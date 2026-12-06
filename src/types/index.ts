@@ -45,12 +45,54 @@ export interface Product {
   version: string;
   categoryId: string;
   retailPrice: number;
+  dealerPrice?: number;
   commission: number;
   status: 'active' | 'inactive';
   dhaka: number;
   chittagong: number;
   slabs: Slab[];
+  variations?: string[];
+  variantGroups?: ProductVariantGroup[];
+  variants?: ProductVariant[];
+  variantPriceCombinations?: ProductVariantPriceCombination[];
   sortOrder?: number;
+}
+
+export interface ProductVariantGroup {
+  id: string;
+  name: string;
+  options: string[];
+  independent?: boolean;
+}
+
+export interface ProductVariant {
+  id: string;
+  attributes: Record<string, string>;
+  dhaka: number;
+  chittagong: number;
+  dealerPrice?: number;
+  retailPrice?: number;
+  price?: number;
+  commissionAdjustment: number;
+}
+
+export interface ProductVariantPriceCombination {
+  id: string;
+  attributes: Record<string, string>;
+  dealerAdjustment: number;
+  retailAdjustment: number;
+}
+
+export type VariantPriceMode = 'additive';
+
+export interface ProductVariantSelection {
+  variantId: string;
+  attributes: Record<string, string>;
+  label?: string;
+  quantity: number;
+  price: number;
+  commission: number;
+  commissionAdjustment: number;
 }
 
 export interface ProductStockEntry {
@@ -74,6 +116,8 @@ export interface ProductStockTransfer {
   from: 'dhaka' | 'chittagong';
   to: 'dhaka' | 'chittagong';
   quantity: number;
+  variantId?: string;
+  orderId?: string;
   note?: string;
 }
 
@@ -82,6 +126,11 @@ export interface OrderItem {
   productName: string;
   version: string;
   variation?: string;
+  variantId?: string;
+  variantAttributes?: Record<string, string>;
+  commissionAdjustment?: number;
+  variantSelections?: ProductVariantSelection[];
+  variantPriceMode?: VariantPriceMode;
   quantity: number;
   basePrice?: number;
   price: number;
@@ -126,6 +175,7 @@ export interface Order {
   paymentReference?: string;
   includePriceIncreaseInCommission?: boolean;
   inventorySource: 'dhaka' | 'chittagong' | 'mixed';
+  stockTransferFrom?: 'dhaka' | 'chittagong';
   showSerialsOnInvoice: boolean;
   shipping?: OrderShippingDetail;
 }
