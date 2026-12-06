@@ -127,7 +127,6 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
     setProductInput(fullName);
     setShowSuggestions(false);
     updateItem(index, 'productId', product.id);
-    updateItem(index, 'productName', fullName);
   };
 
   return (
@@ -546,13 +545,18 @@ export default function NewOrder() {
     setItems((Array.isArray(ord.items) ? ord.items : []).map(item => {
       const allProducts = Array.isArray(effectiveProducts) ? effectiveProducts : [];
       const product = allProducts.find(p => p && p.id === item.productId);
+      const storedName = item.productName || product?.name || '';
+      const storedVersion = item.version || product?.version || '';
+      const canonicalName = storedVersion && storedName.toLowerCase().endsWith(` ${storedVersion}`.toLowerCase())
+        ? storedName.slice(0, -(storedVersion.length + 1)).trim()
+        : storedName;
       const retailPrice = product?.retailPrice ?? (item.basePrice || item.price || 0);
       const commissionPerUnit = product ? product.commission : Number(item.commission || 0) / (item.quantity || 1);
       return {
         id: Math.random().toString(36).substr(2, 9),
         productId: item.productId,
-        productName: item.productName,
-        version: item.version || '',
+        productName: canonicalName,
+        version: storedVersion,
         variation: item.variation || '',
         quantity: item.quantity || 1,
         price: item.price || 0,
