@@ -218,6 +218,7 @@ const getRemote = async <T>(key: string, def: T): Promise<T> => {
         paymentReference: row.payment_reference,
         includePriceIncreaseInCommission: row.include_price_increase_in_commission,
         inventorySource: row.inventory_source,
+        stockTransferFrom: row.stock_transfer_from,
         showSerialsOnInvoice: row.show_serials_on_invoice,
         shipping: row.shipping
       }));
@@ -247,11 +248,16 @@ const getRemote = async <T>(key: string, def: T): Promise<T> => {
         version: row.version,
         categoryId: row.category_id,
         retailPrice: Number(row.retail_price) || 0,
+        dealerPrice: Number(row.dealer_price) || 0,
         commission: Number(row.commission) || 0,
         status: row.status,
         dhaka: row.dhaka,
         chittagong: row.chittagong,
         slabs: row.slabs || [],
+        variations: row.variations || [],
+        variantGroups: row.variant_groups || [],
+        variants: row.variants || [],
+        variantPriceCombinations: row.variant_price_combinations || [],
         sortOrder: row.sort_order
       }));
       // Sort products by sortOrder
@@ -312,6 +318,8 @@ const getRemote = async <T>(key: string, def: T): Promise<T> => {
         from: row.from_location,
         to: row.to_location,
         quantity: row.quantity,
+        variantId: row.variant_id,
+        orderId: row.order_id,
         note: row.note
       }));
     } else if (key === KEYS.RETAIL) {
@@ -517,11 +525,16 @@ const pushRemote = async (key: string, item: any) => {
         version: item.version,
         category_id: item.categoryId,
         retail_price: item.retailPrice,
+        dealer_price: item.dealerPrice,
         commission: item.commission,
         status: item.status,
         dhaka: item.dhaka,
         chittagong: item.chittagong,
         slabs: item.slabs || [],
+        variations: item.variations || [],
+        variant_groups: item.variantGroups || [],
+        variants: item.variants || [],
+        variant_price_combinations: item.variantPriceCombinations || [],
         sort_order: item.sortOrder
       };
     } else if (key === KEYS.DEALERS) {
@@ -580,6 +593,8 @@ const pushRemote = async (key: string, item: any) => {
         from_location: item.from,
         to_location: item.to,
         quantity: item.quantity,
+        variant_id: item.variantId,
+        order_id: item.orderId,
         note: item.note
       };
     } else if (key === KEYS.RETAIL) {
@@ -649,6 +664,35 @@ const pushRemote = async (key: string, item: any) => {
   if (writeError) {
     // Surface as re-throw so callers can toast a DB error to the user.
     throw writeError;
+  }
+};
+
+const applyVariantStockDeltas = async (deltas: Array<{
+  productId: string;
+  variantId: string;
+  location: 'dhaka' | 'chittagong';
+  quantity: number;
+}>) => {
+  const nonZeroDeltas = deltas.filter(delta => delta.quantity !== 0);
+  if (!nonZeroDeltas.length) return;
+
+  const products = await getRemote<Product[]>(KEYS.PRODUCTS, []);
+  const productsToSave = new Map<string, Product>();
+  nonZeroDeltas.forEach(delta => {
+    const product = productsToSave.get(delta.productId)
+      || products.find(candidate => candidate.id === delta.productId);
+    const variant = product?.variants?.find(candidate => candidate.id === delta.variantId);
+    if (!product || !variant) return;
+    const updatedProduct = productsToSave.get(delta.productId) || { ...product };
+    updatedProduct.variants = (updatedProduct.variants || []).map(candidate =>
+      candidate.id === delta.variantId
+        ? { ...candidate, [delta.location]: (Number(candidate[delta.location]) || 0) + delta.quantity }
+        : candidate
+    );
+    productsToSave.set(delta.productId, updatedProduct);
+  });
+  for (const product of productsToSave.values()) {
+    await pushRemote(KEYS.PRODUCTS, product);
   }
 };
 
@@ -738,7 +782,7 @@ export const api = {
     const orders = get<Order[]>(KEYS.ORDERS, []);
 
     const pEntries = entries.filter(e => e && e.productId === productId);
-    const pTransfers = transfers.filter(t => t && t.productId === productId);
+    const pTransfers = transfers.filter(t => t && t.productId === productId && !t.variantId);
     const pOrders = orders.filter(o => o && o.status === 'approved' && !o.isQuote && o.items.some(i => i.productId === productId));
 
     let dhaka = 0;
@@ -763,7 +807,7 @@ export const api = {
     // 3. Subtract Approved Orders
     pOrders.forEach(o => {
       o.items.forEach(item => {
-        if (item && item.productId === productId) {
+        if (item && item.productId === productId && !item.variantSelections?.length && !item.variantId) {
           const qty = Number(item.quantity) || 0;
           const loc = (item.location || o.inventorySource || 'chittagong').toLowerCase();
           if (loc === 'dhaka') dhaka -= qty;
@@ -898,12 +942,16 @@ export const api = {
   saveOrder: async (o: Order) => {
     const orders = await api.getOrders();
     const existing = orders.find(x => x.id === o.id);
-    const order = { ...o, id: o.id || `ORD-${Date.now()}` };
+    const savedDealers = o.type === 'dealer' ? await api.getDealers() : [];
+    const order = {
+      ...o,
+      id: o.id || `ORD-${Date.now()}`,
+      stockTransferFrom: undefined
+    };
     
     // 1. Handle Dealer Balance (only for regular/dealer orders that are approved)
     if (order.type !== 'retail' && !order.isQuote && order.status === 'approved') {
-      const dealers = await api.getDealers();
-      const dealer = dealers.find(d => d.id === order.dealerId);
+      const dealer = savedDealers.find(d => d.id === order.dealerId);
       if (dealer) {
         let adjustment = order.netTotal;
         if (existing && existing.status === 'approved') {
@@ -925,7 +973,81 @@ export const api = {
 
     // 2. Handle Stock Sync (only when approved)
     await pushRemote(KEYS.ORDERS, order);
-    
+
+    const allTransfers = await api.getProductStockTransfers();
+    const existingOrderTransfers = allTransfers.filter(transfer => transfer.orderId === order.id);
+    const oldOrderAffectsVariantStock = !!existing && existing.status === 'approved' && !existing.isQuote;
+    const newOrderAffectsVariantStock = order.status === 'approved' && !order.isQuote;
+    const oldOrderTransferApplied = !!existing && existingOrderTransfers.length > 0;
+    if (oldOrderAffectsVariantStock || newOrderAffectsVariantStock || oldOrderTransferApplied) {
+      const variantStockDeltas = new Map<string, {
+        productId: string;
+        variantId: string;
+        location: 'dhaka' | 'chittagong';
+        quantity: number;
+      }>();
+      const addVariantDelta = (item: Order['items'][number], direction: 1 | -1) => {
+        if (!item.productId) return;
+        const location = item.location === 'dhaka' ? 'dhaka' : 'chittagong';
+        const selections = item.variantSelections?.length
+          ? item.variantSelections
+          : item.variantId
+            ? [{ variantId: item.variantId, quantity: item.quantity }]
+            : [];
+        selections.forEach(selection => {
+          const key = `${item.productId}:${selection.variantId}:${location}`;
+          const current = variantStockDeltas.get(key);
+          variantStockDeltas.set(key, {
+            productId: item.productId,
+            variantId: selection.variantId,
+            location,
+            quantity: (current?.quantity || 0) + direction * (Number(selection.quantity) || 0)
+          });
+        });
+      };
+      const addOrderTransferDelta = (orderToAdjust: Order, direction: 1 | -1) => {
+        if (orderToAdjust.stockTransferFrom !== 'chittagong') return;
+        (orderToAdjust.items || []).forEach(item => {
+          const location = item.location === 'dhaka' ? 'dhaka' : 'chittagong';
+          if (location !== 'dhaka') return;
+          const selections = item.variantSelections?.length
+            ? item.variantSelections
+            : item.variantId
+              ? [{ variantId: item.variantId, quantity: item.quantity }]
+              : [];
+          selections.forEach(selection => {
+            (['chittagong', 'dhaka'] as const).forEach(location => {
+              const transferDirection = location === 'chittagong' ? direction : -direction;
+              const key = `${item.productId}:${selection.variantId}:${location}`;
+              const current = variantStockDeltas.get(key);
+              variantStockDeltas.set(key, {
+                productId: item.productId,
+                variantId: selection.variantId,
+                location,
+                quantity: (current?.quantity || 0) + transferDirection * (Number(selection.quantity) || 0)
+              });
+            });
+          });
+        });
+      };
+
+      if (oldOrderAffectsVariantStock) {
+        (existing.items || []).forEach(item => addVariantDelta(item, 1));
+      }
+      if (oldOrderTransferApplied) {
+        addOrderTransferDelta(existing, 1);
+      }
+      if (newOrderAffectsVariantStock) {
+        (order.items || []).forEach(item => addVariantDelta(item, -1));
+      }
+      await applyVariantStockDeltas([...variantStockDeltas.values()]);
+    }
+
+    const retainedTransfers = allTransfers.filter(transfer => transfer.orderId !== order.id);
+    for (const transfer of allTransfers.filter(candidate => candidate.orderId === order.id)) {
+      await removeRemote(KEYS.PRODUCT_STOCK_TRANSFERS, transfer.id);
+    }
+    setLocal(KEYS.PRODUCT_STOCK_TRANSFERS, retainedTransfers);
     // Sync stock for all products in current and previous order state
     const productIdsToSync = new Set<string>();
     order.items.forEach(i => productIdsToSync.add(i.productId));
@@ -978,6 +1100,57 @@ export const api = {
 
       // 2. Revert Stock
       await removeRemote(KEYS.ORDERS, id);
+
+      const orderTransfers = (await api.getProductStockTransfers()).filter(transfer => transfer.orderId === id);
+      if ((order.status === 'approved' && !order.isQuote) || orderTransfers.length > 0) {
+        const variantDeltaMap = new Map<string, {
+          productId: string;
+          variantId: string;
+          location: 'dhaka' | 'chittagong';
+          quantity: number;
+        }>();
+        const addVariantDelta = (
+          productId: string,
+          variantId: string,
+          location: 'dhaka' | 'chittagong',
+          quantity: number
+        ) => {
+          const key = `${productId}:${variantId}:${location}`;
+          const current = variantDeltaMap.get(key);
+          variantDeltaMap.set(key, {
+            productId,
+            variantId,
+            location,
+            quantity: (current?.quantity || 0) + quantity
+          });
+        };
+        if (order.status === 'approved' && !order.isQuote) {
+          (order.items || []).forEach(item => {
+            const location = item.location === 'dhaka' ? 'dhaka' : 'chittagong';
+            const selections = item.variantSelections?.length
+              ? item.variantSelections
+              : item.variantId
+                ? [{ variantId: item.variantId, quantity: item.quantity }]
+                : [];
+            selections.forEach(selection => {
+              addVariantDelta(item.productId, selection.variantId, location, Number(selection.quantity) || 0);
+            });
+          });
+        }
+        orderTransfers.forEach(transfer => {
+          if (!transfer.variantId) return;
+          const quantity = Number(transfer.quantity) || 0;
+          addVariantDelta(transfer.productId, transfer.variantId, transfer.from, quantity);
+          addVariantDelta(transfer.productId, transfer.variantId, transfer.to, -quantity);
+        });
+        await applyVariantStockDeltas([...variantDeltaMap.values()]);
+      }
+
+      for (const transfer of orderTransfers) {
+        await removeRemote(KEYS.PRODUCT_STOCK_TRANSFERS, transfer.id);
+      }
+      const currentTransfers = get<ProductStockTransfer[]>(KEYS.PRODUCT_STOCK_TRANSFERS, []);
+      setLocal(KEYS.PRODUCT_STOCK_TRANSFERS, currentTransfers.filter(transfer => transfer.orderId !== id));
       
       // Update local storage immediately so syncProductStock sees the deletion
       const currentOrders = get<Order[]>(KEYS.ORDERS, []);
@@ -1167,12 +1340,67 @@ export const api = {
   getProductStockTransfers: () => getRemote<ProductStockTransfer[]>(KEYS.PRODUCT_STOCK_TRANSFERS, []),
   saveProductStockTransfer: async (t: ProductStockTransfer) => {
     const transfers = await api.getProductStockTransfers();
-    let transfer = { ...t };
+    const transfer = { ...t };
     if (!transfer.id) {
       const lastTransfer = [...transfers].sort((a, b) => (a.id || '').localeCompare(b.id || '', undefined, { numeric: true, sensitivity: 'base' })).reverse()[0];
       const lastIdMatch = lastTransfer?.id?.match(/\d+/);
       const nextIdNum = lastIdMatch ? parseInt(lastIdMatch[0]) + 1 : 1;
       transfer.id = `T${String(nextIdNum).padStart(4, '0')}`;
+    }
+
+    const existing = transfers.find(candidate => candidate.id === transfer.id);
+    if (existing?.orderId) {
+      return { success: false, message: 'Order-generated transfers can only be changed by editing the order.' };
+    }
+
+    if (existing?.variantId || transfer.variantId) {
+      const quantity = Number(transfer.quantity);
+      if (transfer.variantId && (!Number.isInteger(quantity) || quantity <= 0 || transfer.from === transfer.to)) {
+        return { success: false, message: 'Choose a valid option and a positive whole-number transfer quantity.' };
+      }
+
+      const products = await api.getProducts();
+      const product = products.find(candidate => candidate.id === transfer.productId);
+      const variant = transfer.variantId
+        ? product?.variants?.find(candidate => candidate.id === transfer.variantId)
+        : undefined;
+      if (!product || (transfer.variantId && !variant)) {
+        return { success: false, message: 'The selected product option is no longer available.' };
+      }
+      const previousSameSourceQty = existing?.productId === transfer.productId
+        && existing.variantId === transfer.variantId
+        && existing.from === transfer.from
+        ? Number(existing.quantity) || 0
+        : 0;
+      const availableAtSource = variant ? Number(variant[transfer.from]) || 0 : 0;
+      if (transfer.variantId && quantity > availableAtSource + previousSameSourceQty) {
+        return { success: false, message: `Insufficient option stock in ${transfer.from === 'dhaka' ? 'Dhaka' : 'CTG'}. Available: ${availableAtSource + previousSameSourceQty}` };
+      }
+
+      const deltas = new Map<string, { productId: string; variantId: string; location: 'dhaka' | 'chittagong'; quantity: number }>();
+      const addDelta = (productId: string, variantId: string, location: 'dhaka' | 'chittagong', delta: number) => {
+        const key = `${productId}:${variantId}:${location}`;
+        const current = deltas.get(key);
+        deltas.set(key, {
+          productId,
+          variantId,
+          location,
+          quantity: (current?.quantity || 0) + delta
+        });
+      };
+      if (existing?.variantId) {
+        addDelta(existing.productId, existing.variantId, existing.from, Number(existing.quantity) || 0);
+        addDelta(existing.productId, existing.variantId, existing.to, -(Number(existing.quantity) || 0));
+      }
+      if (transfer.variantId) {
+        addDelta(transfer.productId, transfer.variantId, transfer.from, -quantity);
+        addDelta(transfer.productId, transfer.variantId, transfer.to, quantity);
+      }
+
+      await pushRemote(KEYS.PRODUCT_STOCK_TRANSFERS, transfer);
+      await applyVariantStockDeltas([...deltas.values()]);
+      await api.syncProductStock(transfer.productId);
+      return transfer;
     }
     
     // Sync with product stock
@@ -1184,10 +1412,29 @@ export const api = {
     const transfers = await api.getProductStockTransfers();
     const transfer = transfers.find(t => t.id === id);
     if (transfer) {
+      if (transfer.orderId) {
+        throw new Error('Order-generated transfers must be reversed by deleting or editing their order.');
+      }
       await removeRemote(KEYS.PRODUCT_STOCK_TRANSFERS, id);
       // Force local update for instant sync
       const current = get<ProductStockTransfer[]>(KEYS.PRODUCT_STOCK_TRANSFERS, []);
       setLocal(KEYS.PRODUCT_STOCK_TRANSFERS, current.filter(t => t.id !== id));
+      if (transfer.variantId) {
+        await applyVariantStockDeltas([
+          {
+            productId: transfer.productId,
+            variantId: transfer.variantId,
+            location: transfer.from,
+            quantity: Number(transfer.quantity) || 0
+          },
+          {
+            productId: transfer.productId,
+            variantId: transfer.variantId,
+            location: transfer.to,
+            quantity: -(Number(transfer.quantity) || 0)
+          }
+        ]);
+      }
       await api.syncProductStock(transfer.productId);
     }
   },
