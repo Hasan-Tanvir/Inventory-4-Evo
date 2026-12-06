@@ -127,6 +127,7 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
     setProductInput(fullName);
     setShowSuggestions(false);
     updateItem(index, 'productId', product.id);
+    updateItem(index, 'productName', fullName);
   };
 
   return (
@@ -541,18 +542,13 @@ export default function NewOrder() {
     setItems((Array.isArray(ord.items) ? ord.items : []).map(item => {
       const allProducts = Array.isArray(effectiveProducts) ? effectiveProducts : [];
       const product = allProducts.find(p => p && p.id === item.productId);
-      const storedName = item.productName || product?.name || '';
-      const storedVersion = item.version || product?.version || '';
-      const canonicalName = storedVersion && storedName.toLowerCase().endsWith(` ${storedVersion}`.toLowerCase())
-        ? storedName.slice(0, -(storedVersion.length + 1)).trim()
-        : storedName;
       const retailPrice = product?.retailPrice ?? (item.basePrice || item.price || 0);
       const commissionPerUnit = product ? product.commission : Number(item.commission || 0) / (item.quantity || 1);
       return {
         id: Math.random().toString(36).substr(2, 9),
         productId: item.productId,
-        productName: canonicalName,
-        version: storedVersion,
+        productName: item.productName,
+        version: item.version || '',
         variation: item.variation || '',
         quantity: item.quantity || 1,
         price: item.price || 0,
@@ -745,7 +741,6 @@ export default function NewOrder() {
       mainOrderId: mainOrderId.trim() || undefined,
       createdBy: api.getCurrentUser()?.id || 'unknown',
       isQuote: shouldSaveAsQuote,
-      includeInDealerBalance: false,
       retailPaymentStatus: orderType === 'retail' ? retailPaymentStatus : undefined,
       partialAmount: orderType === 'retail' && retailPaymentStatus === 'partial' ? partialAmount : undefined,
       includePriceIncreaseInCommission: false,
@@ -831,7 +826,6 @@ export default function NewOrder() {
     mainOrderId: mainOrderId.trim() || undefined,
     createdBy: api.getCurrentUser()?.id || 'unknown',
     isQuote: true,
-    includeInDealerBalance: false,
     inventorySource,
     showSerialsOnInvoice: showSerials,
   });
@@ -926,7 +920,7 @@ export default function NewOrder() {
                       <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Type</label>
                       <select value={orderType} onChange={e => setOrderType(e.target.value as any)} className="w-full border border-slate-300 bg-slate-50 px-3 py-2 text-sm rounded-lg outline-none">
                         <option value="dealer">Dealer</option>
-                        <option value="retail">Retail</option>
+                        {(!isMember || (editOrderId && originalOrderType === 'retail')) && <option value="retail">Retail</option>}
                       </select>
                     </div>
                     <div>
@@ -964,7 +958,6 @@ export default function NewOrder() {
                         <div className="font-bold text-blue-900 text-sm">{selectedDealer.name}</div>
                         <div className="text-[10px] text-blue-700 mt-1">{selectedDealer.address}</div>
                         <div className="text-[10px] text-blue-700 mt-1">Assigned Officer: {selectedDealer.officerName || 'N/A'}</div>
-                        <div className="text-xs font-black text-slate-800 mt-2">Current Balance: <span className={selectedDealer.balance >= 0 ? 'text-emerald-700' : 'text-red-700'}>{selectedDealer.balance >= 0 ? '+' : '-'} {formatNumber(Math.abs(selectedDealer.balance || 0))}</span></div>
                         <button onClick={() => setSelectedDealer(null)} className="mt-2 text-[10px] font-black uppercase text-blue-600 hover:underline">Change Dealer</button>
                       </div>
                     )}

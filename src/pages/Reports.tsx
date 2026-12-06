@@ -155,11 +155,7 @@ const Reports = () => {
         const productReport = salesReportType === 'dealer' || officerSubtype === 'product';
         const key = (salesReportType === 'officer' && officerSubtype === 'dealer')
           ? `${o.customerName || 'Unknown'}${selectedEntity === 'all' ? ` [${o.officer || 'Unassigned'}]` : ''}`
-          : [
-              item.productName || product?.name || 'Unknown',
-              item.version,
-              item.variation
-            ].filter(Boolean).join(' - ');
+          : item.productId || item.productName;
         
         if (!summary[key]) {
           summary[key] = {
