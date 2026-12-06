@@ -212,6 +212,7 @@ const getRemote = async <T>(key: string, def: T): Promise<T> => {
         createdBy: row.created_by,
         approvedBy: row.approved_by,
         isQuote: row.is_quote,
+        includeInDealerBalance: row.include_in_dealer_balance ?? false,
         retailPaymentStatus: row.retail_payment_status,
         partialAmount: Number(row.partial_amount) || 0,
         retailPaymentDate: row.retail_payment_date,
@@ -483,6 +484,7 @@ const pushRemote = async (key: string, item: any) => {
         created_by: item.createdBy,
         approved_by: item.approvedBy,
         is_quote: item.isQuote,
+        include_in_dealer_balance: item.includeInDealerBalance ?? false,
         retail_payment_status: item.retailPaymentStatus,
         partial_amount: item.partialAmount,
         retail_payment_date: item.retailPaymentDate,
@@ -902,26 +904,40 @@ export const api = {
     const existing = orders.find(x => x.id === o.id);
     const order = { ...o, id: o.id || `ORD-${Date.now()}` };
     
-    // 1. Handle Dealer Balance (only for regular/dealer orders that are approved)
+    // 1. Handle dealer balance for approved orders and opted-in quotations.
+    const dealers = await api.getDealers();
+
     if (order.type !== 'retail' && !order.isQuote && order.status === 'approved') {
-      const dealers = await api.getDealers();
       const dealer = dealers.find(d => d.id === order.dealerId);
       if (dealer) {
         let adjustment = order.netTotal;
-        if (existing && existing.status === 'approved') {
+        if (existing && existing.status === 'approved' && !existing.isQuote) {
           adjustment = order.netTotal - existing.netTotal;
-        } else if (existing && existing.status !== 'approved') {
-           // transition from non-approved to approved
-           adjustment = order.netTotal;
         }
         await api.saveDealer({ ...dealer, balance: (dealer.balance || 0) - adjustment });
       }
-    } else if (existing && existing.status === 'approved' && (order.status !== 'approved' || order.isQuote)) {
-      // transition from approved to non-approved/quote (revert balance)
-      const dealers = await api.getDealers();
+    } else if (existing && existing.status === 'approved' && !existing.isQuote && (order.status !== 'approved' || order.isQuote)) {
       const dealer = dealers.find(d => d.id === existing.dealerId);
       if (dealer) {
         await api.saveDealer({ ...dealer, balance: (dealer.balance || 0) + existing.netTotal });
+      }
+    }
+
+    if (existing?.isQuote && existing.includeInDealerBalance) {
+      const previousDealer = dealers.find(d => d.id === existing.dealerId);
+      const quoteChangedOrRemoved = !order.isQuote || !order.includeInDealerBalance || order.dealerId !== existing.dealerId;
+      const shouldRevert = quoteChangedOrRemoved;
+      if (shouldRevert && previousDealer) {
+        await api.saveDealer({ ...previousDealer, balance: (previousDealer.balance || 0) + existing.netTotal });
+      }
+    }
+
+    if (order.isQuote && order.includeInDealerBalance && order.type === 'dealer' && order.dealerId) {
+      const dealer = dealers.find(d => d.id === order.dealerId);
+      if (dealer) {
+        const sameIncludedQuote = existing?.isQuote && existing.includeInDealerBalance && existing.dealerId === order.dealerId;
+        const adjustment = sameIncludedQuote ? order.netTotal - existing.netTotal : order.netTotal;
+        await api.saveDealer({ ...dealer, balance: (dealer.balance || 0) - adjustment });
       }
     }
 

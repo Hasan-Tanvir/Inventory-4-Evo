@@ -121,6 +121,7 @@ export interface Order {
   createdBy: string;
   approvedBy?: string;
   isQuote: boolean;
+  includeInDealerBalance?: boolean;
   retailPaymentStatus?: 'paid' | 'unpaid' | 'partial';
   partialAmount?: number;
   retailPaymentDate?: string;
