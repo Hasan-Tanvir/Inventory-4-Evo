@@ -1659,15 +1659,15 @@ export default function NewOrder() {
                       </div>
                     ) : (
                       <div className="bg-blue-50/50 border border-blue-100 p-3 rounded-lg">
-                        <div className="flex items-center justify-between gap-3">
-                          <div className="font-bold text-blue-900 text-sm">{selectedDealer.name}</div>
-                          <div className={cn('shrink-0 text-xs font-bold', (dealerBalanceMap[selectedDealer.id] || 0) < 0 ? 'text-red-600' : 'text-green-600')}>
-                            {formatDealerBalance(dealerBalanceMap[selectedDealer.id] || 0)}
-                          </div>
-                        </div>
+                        <div className="font-bold text-blue-900 text-sm">{selectedDealer.name}</div>
                         <div className="text-[10px] text-blue-700 mt-1">{selectedDealer.address}</div>
                         <div className="text-[10px] text-blue-700 mt-1">Assigned Officer: {selectedDealer.officerName || 'N/A'}</div>
                         <button onClick={() => setSelectedDealer(null)} className="mt-2 text-[10px] font-black uppercase text-blue-600 hover:underline">Change Dealer</button>
+                        <div className="text-[10px] text-blue-700 mt-1">
+                          Current Balance: <span className={cn('font-bold', (dealerBalanceMap[selectedDealer.id] || 0) < 0 ? 'text-red-600' : 'text-green-600')}>
+                            {formatDealerBalance(dealerBalanceMap[selectedDealer.id] || 0)}
+                          </span>
+                        </div>
                       </div>
                     )}
                   </div>
