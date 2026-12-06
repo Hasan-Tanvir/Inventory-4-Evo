@@ -370,10 +370,7 @@ const Dealers = () => {
     safeDealers.forEach(d => {
       if (!d) return;
       const billed = safeOrders
-        .filter(o => o && o.dealerId === d.id && (
-          (!o.isQuote && o.status === 'approved') ||
-          (o.isQuote && o.includeInDealerBalance)
-        ))
+        .filter(o => o && o.status === 'approved' && !o.isQuote && o.dealerId === d.id)
         .reduce((sum, o) => sum + Number(o.netTotal || 0), 0);
       const paid = safePayments
         .filter(p => p && p.dealerId === d.id && p.status !== 'pending')

@@ -107,19 +107,15 @@ const Balance = () => {
     if (!selectedDealerId) return [];
     
     const dealerOrders = orders
-      .filter(o => o.dealerId === selectedDealerId && (
-        (!o.isQuote && ['approved', 'pending'].includes(o.status || 'pending')) ||
-        (o.isQuote && o.includeInDealerBalance)
-      ))
+      .filter(o => o.dealerId === selectedDealerId && !o.isQuote && ['approved', 'pending'].includes(o.status || 'pending'))
       .map(o => ({
       date: o.date,
       ref: o.id,
-      type: o.isQuote ? 'Quotation' : 'Order',
-      debit: o.isQuote ? o.netTotal : (o.status === 'approved' ? o.netTotal : 0),
+      type: 'Order',
+      // Only actually bill the dealer once order is APPROVED; placed orders are preview only
+      debit: o.status === 'approved' ? o.netTotal : 0,
       credit: 0,
-      notes: o.isQuote
-        ? (o.notes ? `Quotation: ${o.notes}` : 'Quotation')
-        : ((o.status === 'pending' ? '[PLACED] ' : '') + (o.notes ? `Sales Order: ${o.notes}` : 'Sales Order'))
+      notes: (o.status === 'pending' ? '[PLACED] ' : '') + (o.notes ? `Sales Order: ${o.notes}` : 'Sales Order')
     }));
 
     const dealerPayments = payments.filter(p => p.dealerId === selectedDealerId && p.status !== 'pending').map(p => ({

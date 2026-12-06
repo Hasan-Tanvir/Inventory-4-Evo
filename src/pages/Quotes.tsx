@@ -9,7 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Search, Edit, Trash2, List, LayoutGrid, Eye, FileText, Wallet } from 'lucide-react';
+import { Search, Edit, Trash2, List, LayoutGrid, Eye, FileText } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { showSuccess } from '@/utils/toast';
 import { formatDisplayDate } from '@/utils/date';
@@ -43,17 +43,6 @@ const Quotes = () => {
       setOrders(allOrders.filter(o => o.isQuote));
       showSuccess("Quotation deleted");
     }
-  };
-
-  const toggleDealerBalance = async (quote: Order) => {
-    if (quote.type !== 'dealer' || !quote.dealerId) {
-      showSuccess('This quotation is not linked to a dealer');
-      return;
-    }
-    const updated = { ...quote, includeInDealerBalance: !quote.includeInDealerBalance };
-    await api.saveOrder(updated);
-    setOrders(prev => prev.map(o => o.id === quote.id ? updated : o));
-    showSuccess(updated.includeInDealerBalance ? 'Quotation included in dealer balance' : 'Quotation excluded from dealer balance');
   };
 
   const filtered = orders.filter(o => 
@@ -132,7 +121,6 @@ const Quotes = () => {
                     </TableCell>
                     <TableCell className="font-black text-slate-900 whitespace-nowrap">{o.netTotal.toLocaleString()}</TableCell>
                     <TableCell className="text-right space-x-1 whitespace-nowrap">
-                      {o.type === 'dealer' && <Button variant="ghost" size="icon" title={o.includeInDealerBalance ? 'Exclude quote from dealer balance' : 'Include quote in dealer balance'} className={cn("h-8 w-8 rounded-lg", o.includeInDealerBalance ? "text-emerald-600 bg-emerald-50" : "text-slate-400")} onClick={() => toggleDealerBalance(o)}><Wallet className="w-4 h-4" /></Button>}
                       <Button variant="ghost" size="icon" className="h-8 w-8 rounded-lg" onClick={() => setInvoiceOrder(o)}><Eye className="w-4 h-4" /></Button>
                       <Button variant="ghost" size="icon" className="h-8 w-8 rounded-lg" onClick={() => navigate(`/new-order?edit=${o.id}`)}><Edit className="w-4 h-4" /></Button>
                       <Button variant="ghost" size="icon" className="h-8 w-8 rounded-lg text-red-400" onClick={() => handleDelete(o.id)}><Trash2 className="w-4 h-4" /></Button>
@@ -160,7 +148,6 @@ const Quotes = () => {
                     <span className="text-xs font-black text-slate-900">{o.netTotal.toLocaleString()}</span>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {o.type === 'dealer' && <Button variant={o.includeInDealerBalance ? 'default' : 'outline'} size="sm" className="h-8" onClick={() => toggleDealerBalance(o)}><Wallet className="w-3.5 h-3.5 mr-1" /> Balance</Button>}
                     <Button variant="outline" size="sm" className="h-8" onClick={() => setInvoiceOrder(o)}><Eye className="w-3.5 h-3.5 mr-1" /> View</Button>
                     <Button variant="outline" size="sm" className="h-8" onClick={() => navigate(`/new-order?edit=${o.id}`)}><Edit className="w-3.5 h-3.5 mr-1" /> Edit</Button>
                     <Button variant="outline" size="sm" className="h-8 text-red-500" onClick={() => handleDelete(o.id)}><Trash2 className="w-3.5 h-3.5 mr-1" /> Delete</Button>
