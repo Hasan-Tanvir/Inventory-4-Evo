@@ -76,6 +76,7 @@ create table if not exists public.orders (
   created_by text,
   approved_by text,
   is_quote boolean not null default false,
+  include_in_dealer_balance boolean not null default false,
   retail_payment_status text,
   partial_amount numeric,
   retail_payment_date text,

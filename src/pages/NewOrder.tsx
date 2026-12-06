@@ -7,7 +7,7 @@ import { api } from '@/services/api';
 import { formatNumber, generateInvoiceHtml, printDoc } from '@/utils/invoice-generator';
 import { getTodayISO } from '@/utils/date';
 import { showSuccess, showError } from '@/utils/toast';
-import { Dealer, Officer, Product, Order, Customization } from '@/types';
+import { Dealer, Officer, Product, Order, Customization, Payment } from '@/types';
 import { Trash2, ChevronDown, ChevronUp, Plus, GripVertical, Download, FileText, X, RefreshCcw } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors, DragEndEvent } from '@dnd-kit/core';
@@ -360,6 +360,7 @@ export default function NewOrder() {
   const [dealers, setDealers] = useState<Dealer[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [payments, setPayments] = useState<Payment[]>([]);
   const [officers, setOfficers] = useState<Officer[]>([]);
   const [settings, setSettings] = useState<Customization | null>(null);
 
@@ -430,25 +431,28 @@ export default function NewOrder() {
   );
 
   const loadData = async () => {
-    const [dealers, products, orders, officers, settings] = await Promise.all([
+    const [dealers, products, orders, payments, officers, settings] = await Promise.all([
       api.getDealers(),
       api.getProducts(),
       api.getOrders(),
+      api.getPayments(),
       api.getOfficers(),
       api.getCustomization()
     ]);
     const d = dealers || [];
     const p = products || [];
     const o = orders || [];
+    const pay = payments || [];
     const off = officers || [];
     
     setDealers(d);
     setProducts(p);
     setOrders(o);
+    setPayments(pay);
     setOfficers(off);
     setSettings(settings);
 
-    return { dealers: d, products: p, orders: o, officers: off, settings };
+    return { dealers: d, products: p, orders: o, payments: pay, officers: off, settings };
   };
 
   useEffect(() => {
@@ -542,13 +546,18 @@ export default function NewOrder() {
     setItems((Array.isArray(ord.items) ? ord.items : []).map(item => {
       const allProducts = Array.isArray(effectiveProducts) ? effectiveProducts : [];
       const product = allProducts.find(p => p && p.id === item.productId);
+      const storedName = item.productName || product?.name || '';
+      const storedVersion = item.version || product?.version || '';
+      const canonicalName = storedVersion && storedName.toLowerCase().endsWith(` ${storedVersion}`.toLowerCase())
+        ? storedName.slice(0, -(storedVersion.length + 1)).trim()
+        : storedName;
       const retailPrice = product?.retailPrice ?? (item.basePrice || item.price || 0);
       const commissionPerUnit = product ? product.commission : Number(item.commission || 0) / (item.quantity || 1);
       return {
         id: Math.random().toString(36).substr(2, 9),
         productId: item.productId,
-        productName: item.productName,
-        version: item.version || '',
+        productName: canonicalName,
+        version: storedVersion,
         variation: item.variation || '',
         quantity: item.quantity || 1,
         price: item.price || 0,
@@ -652,6 +661,23 @@ export default function NewOrder() {
   };
 
   const filledItems = items.filter(item => item.productId);
+
+  const getActualDealerBalance = (dealerId?: string) => {
+    if (!dealerId) return 0;
+    const billed = (Array.isArray(orders) ? orders : [])
+      .filter(o => o && o.dealerId === dealerId && (
+        (!o.isQuote && o.status === 'approved') ||
+        (o.isQuote && o.includeInDealerBalance)
+      ))
+      .reduce((sum, o) => sum + Number(o.netTotal || 0), 0);
+    const paid = (Array.isArray(payments) ? payments : [])
+      .filter(p => p && p.dealerId === dealerId && p.status !== 'pending')
+      .reduce((sum, p) => p.type === 'Last balance Due'
+        ? sum - Number(p.amount || 0)
+        : sum + Number(p.amount || 0), 0);
+    return paid - billed;
+  };
+
   const subtotal = filledItems.reduce((sum, item) => sum + (item.total || 0), 0);
   const netTotal = subtotal - (Number(discount) || 0) + (Number(extra) || 0);
   const totalBaseCommission = filledItems.reduce((sum, item) => sum + (item.commission || 0), 0);
@@ -920,7 +946,7 @@ export default function NewOrder() {
                       <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Type</label>
                       <select value={orderType} onChange={e => setOrderType(e.target.value as any)} className="w-full border border-slate-300 bg-slate-50 px-3 py-2 text-sm rounded-lg outline-none">
                         <option value="dealer">Dealer</option>
-                        {(!isMember || (editOrderId && originalOrderType === 'retail')) && <option value="retail">Retail</option>}
+                        <option value="retail">Retail</option>
                       </select>
                     </div>
                     <div>
@@ -958,6 +984,10 @@ export default function NewOrder() {
                         <div className="font-bold text-blue-900 text-sm">{selectedDealer.name}</div>
                         <div className="text-[10px] text-blue-700 mt-1">{selectedDealer.address}</div>
                         <div className="text-[10px] text-blue-700 mt-1">Assigned Officer: {selectedDealer.officerName || 'N/A'}</div>
+                        {(() => {
+                          const actualBalance = getActualDealerBalance(selectedDealer.id);
+                          return <div className="text-xs font-black text-slate-800 mt-2">Current Balance: <span className={actualBalance >= 0 ? 'text-emerald-700' : 'text-red-700'}>{actualBalance >= 0 ? '+' : '-'} {formatNumber(Math.abs(actualBalance))}</span></div>;
+                        })()}
                         <button onClick={() => setSelectedDealer(null)} className="mt-2 text-[10px] font-black uppercase text-blue-600 hover:underline">Change Dealer</button>
                       </div>
                     )}

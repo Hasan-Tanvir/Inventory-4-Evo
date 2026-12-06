@@ -44,10 +44,14 @@ export function generateInvoiceHtml(order: Order, isQuoteDoc: boolean, settings:
     const serialLine = showSerials && item.serialNumbers && item.serialNumbers.length > 0 
       ? `<br/><span style="font-size:14px;color:#444;font-style:italic;">S/N: ${item.serialNumbers.join(', ')}</span>` 
       : '';
+    const baseName = item.productName || '';
+    const displayName = item.version && baseName.toLowerCase().endsWith(` ${item.version}`.toLowerCase())
+      ? baseName
+      : `${baseName}${item.version ? ` ${item.version}` : ''}`;
     return `
       <tr>
         <td style="border:1px solid #777;padding:5px 7px;text-align:center;">${i + 1}.</td>
-        <td style="border:1px solid #777;padding:5px 7px;">${item.productName || ''}${variationLine}${serialLine}</td>
+        <td style="border:1px solid #777;padding:5px 7px;">${displayName}${variationLine}${serialLine}</td>
         <td style="border:1px solid #777;padding:5px 7px;text-align:right;">${formatNumber(item.price)}</td>
         <td style="border:1px solid #777;padding:5px 7px;text-align:right;">${item.quantity}</td>
         <td style="border:1px solid #777;padding:5px 7px;text-align:right;">${formatNumber(item.total)}</td>
