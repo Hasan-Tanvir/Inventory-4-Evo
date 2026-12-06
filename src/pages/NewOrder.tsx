@@ -1,13 +1,13 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import Layout from '@/components/Layout';
 import { api } from '@/services/api';
 import { formatNumber, generateInvoiceHtml, printDoc } from '@/utils/invoice-generator';
 import { getTodayISO } from '@/utils/date';
 import { showSuccess, showError } from '@/utils/toast';
-import { Dealer, Officer, Product, ProductVariant, ProductVariantGroup, ProductVariantSelection, Order, Customization } from '@/types';
+import { Dealer, Officer, Product, ProductVariant, ProductVariantGroup, ProductVariantSelection, Order, Payment, Customization } from '@/types';
 import { Trash2, ChevronDown, ChevronUp, Plus, GripVertical, Download, FileText, X, RefreshCcw, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors, DragEndEvent } from '@dnd-kit/core';
@@ -39,6 +39,8 @@ const emptyItem = () => ({
 
 type OrderItemRow = ReturnType<typeof emptyItem>;
 type OrderType = 'dealer' | 'retail';
+
+const formatDealerBalance = (balance: number) => `${balance >= 0 ? '+' : '-'} ${Math.abs(balance).toLocaleString('en-IN')}`;
 
 const getProductBasePrice = (product: Product, orderType: OrderType, quantity: number) => {
   if (orderType === 'retail') return Number(product.retailPrice) || 0;
@@ -658,6 +660,7 @@ export default function NewOrder() {
   const [dealers, setDealers] = useState<Dealer[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [payments, setPayments] = useState<Payment[]>([]);
   const [officers, setOfficers] = useState<Officer[]>([]);
   const [settings, setSettings] = useState<Customization | null>(null);
 
@@ -728,10 +731,11 @@ export default function NewOrder() {
   );
 
   const loadData = async () => {
-    const [dealers, products, orders, officers, settings] = await Promise.all([
+    const [dealers, products, orders, payments, officers, settings] = await Promise.all([
       api.getDealers(),
       api.getProducts(),
       api.getOrders(),
+      api.getPayments(),
       api.getOfficers(),
       api.getCustomization()
     ]);
@@ -743,6 +747,7 @@ export default function NewOrder() {
     setDealers(d);
     setProducts(p);
     setOrders(o);
+    setPayments(payments || []);
     setOfficers(off);
     setSettings(settings);
 
@@ -925,6 +930,23 @@ export default function NewOrder() {
     const safeDealers = Array.isArray(dealers) ? dealers : [];
     setDealerSuggestions(safeDealers.filter(d => d && d.name && d.name.toLowerCase().includes(value.toLowerCase())));
   };
+
+  const dealerBalanceMap = useMemo(() => {
+    const balances: Record<string, number> = {};
+    dealers.forEach(dealer => {
+      const billed = orders
+        .filter(order => order && order.status === 'approved' && !order.isQuote && order.dealerId === dealer.id)
+        .reduce((sum, order) => sum + Number(order.netTotal || 0), 0);
+      const paid = payments
+        .filter(payment => payment && payment.dealerId === dealer.id && payment.status !== 'pending')
+        .reduce((sum, payment) => {
+          const amount = Number(payment.amount || 0);
+          return payment.type === 'Last balance Due' ? sum - amount : sum + amount;
+        }, 0);
+      balances[dealer.id] = paid - billed;
+    });
+    return balances;
+  }, [dealers, orders, payments]);
 
   const pickDealer = (dealer: Dealer) => {
     setSelectedDealer(dealer);
@@ -1595,7 +1617,7 @@ export default function NewOrder() {
                       <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Type</label>
                       <select value={orderType} onChange={e => changeOrderType(e.target.value as OrderType)} className="w-full border border-slate-300 bg-slate-50 px-3 py-2 text-sm rounded-lg outline-none">
                         <option value="dealer">Dealer</option>
-                        {(!isMember || (editOrderId && originalOrderType === 'retail')) && <option value="retail">Retail</option>}
+                        <option value="retail">Retail</option>
                       </select>
                     </div>
                     <div>
@@ -1621,8 +1643,15 @@ export default function NewOrder() {
                           <div className="absolute left-0 right-0 top-full z-30 mt-1 bg-white border border-slate-200 shadow-xl rounded-lg overflow-hidden">
                             {dealerSuggestions.map(d => (
                               <button key={d.id} onClick={() => pickDealer(d)} className="w-full text-left px-4 py-2 text-sm hover:bg-slate-50 border-b last:border-0">
-                                <div className="font-bold">{d.name}</div>
-                                <div className="text-[10px] text-slate-500">{d.address}</div>
+                                <div className="flex items-start justify-between gap-3">
+                                  <div className="min-w-0">
+                                    <div className="font-bold">{d.name}</div>
+                                    <div className="text-[10px] text-slate-500">{d.address}</div>
+                                  </div>
+                                  <div className={cn('shrink-0 text-xs font-bold', (dealerBalanceMap[d.id] || 0) < 0 ? 'text-red-600' : 'text-green-600')}>
+                                    {formatDealerBalance(dealerBalanceMap[d.id] || 0)}
+                                  </div>
+                                </div>
                               </button>
                             ))}
                           </div>
@@ -1634,6 +1663,11 @@ export default function NewOrder() {
                         <div className="text-[10px] text-blue-700 mt-1">{selectedDealer.address}</div>
                         <div className="text-[10px] text-blue-700 mt-1">Assigned Officer: {selectedDealer.officerName || 'N/A'}</div>
                         <button onClick={() => setSelectedDealer(null)} className="mt-2 text-[10px] font-black uppercase text-blue-600 hover:underline">Change Dealer</button>
+                        <div className="text-[10px] text-blue-700 mt-1">
+                          Current Balance: <span className={cn('font-bold', (dealerBalanceMap[selectedDealer.id] || 0) < 0 ? 'text-red-600' : 'text-green-600')}>
+                            {formatDealerBalance(dealerBalanceMap[selectedDealer.id] || 0)}
+                          </span>
+                        </div>
                       </div>
                     )}
                   </div>
