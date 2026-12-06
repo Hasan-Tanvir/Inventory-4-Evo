@@ -7,7 +7,7 @@ import { api } from '@/services/api';
 import { formatNumber, generateInvoiceHtml, printDoc } from '@/utils/invoice-generator';
 import { getTodayISO } from '@/utils/date';
 import { showSuccess, showError } from '@/utils/toast';
-import { Dealer, Officer, Product, Order, Customization, Payment } from '@/types';
+import { Dealer, Officer, Product, Order, Customization } from '@/types';
 import { Trash2, ChevronDown, ChevronUp, Plus, GripVertical, Download, FileText, X, RefreshCcw } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors, DragEndEvent } from '@dnd-kit/core';
@@ -359,7 +359,6 @@ export default function NewOrder() {
   const [dealers, setDealers] = useState<Dealer[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
-  const [payments, setPayments] = useState<Payment[]>([]);
   const [officers, setOfficers] = useState<Officer[]>([]);
   const [settings, setSettings] = useState<Customization | null>(null);
 
@@ -430,28 +429,25 @@ export default function NewOrder() {
   );
 
   const loadData = async () => {
-    const [dealers, products, orders, payments, officers, settings] = await Promise.all([
+    const [dealers, products, orders, officers, settings] = await Promise.all([
       api.getDealers(),
       api.getProducts(),
       api.getOrders(),
-      api.getPayments(),
       api.getOfficers(),
       api.getCustomization()
     ]);
     const d = dealers || [];
     const p = products || [];
     const o = orders || [];
-    const pay = payments || [];
     const off = officers || [];
     
     setDealers(d);
     setProducts(p);
     setOrders(o);
-    setPayments(pay);
     setOfficers(off);
     setSettings(settings);
 
-    return { dealers: d, products: p, orders: o, payments: pay, officers: off, settings };
+    return { dealers: d, products: p, orders: o, officers: off, settings };
   };
 
   useEffect(() => {
@@ -660,21 +656,6 @@ export default function NewOrder() {
   };
 
   const filledItems = items.filter(item => item.productId);
-
-  const getDealerTabBalance = (dealerId?: string) => {
-    if (!dealerId) return 0;
-    const billed = (Array.isArray(orders) ? orders : [])
-      .filter(o => o && o.status === 'approved' && !o.isQuote && o.dealerId === dealerId)
-      .reduce((sum, o) => sum + Number(o.netTotal || 0), 0);
-    const paid = (Array.isArray(payments) ? payments : [])
-      .filter(p => p && p.dealerId === dealerId && p.status !== 'pending')
-      .reduce((sum, p) => {
-        const amount = Number(p.amount || 0);
-        return p.type === 'Last balance Due' ? sum - amount : sum + amount;
-      }, 0);
-    return paid - billed;
-  };
-
   const subtotal = filledItems.reduce((sum, item) => sum + (item.total || 0), 0);
   const netTotal = subtotal - (Number(discount) || 0) + (Number(extra) || 0);
   const totalBaseCommission = filledItems.reduce((sum, item) => sum + (item.commission || 0), 0);
@@ -983,10 +964,7 @@ export default function NewOrder() {
                         <div className="font-bold text-blue-900 text-sm">{selectedDealer.name}</div>
                         <div className="text-[10px] text-blue-700 mt-1">{selectedDealer.address}</div>
                         <div className="text-[10px] text-blue-700 mt-1">Assigned Officer: {selectedDealer.officerName || 'N/A'}</div>
-                        {(() => {
-                          const actualBalance = getDealerTabBalance(selectedDealer.id);
-                          return <div className="text-xs font-black text-slate-800 mt-2">Current Balance: <span className={actualBalance >= 0 ? 'text-emerald-700' : 'text-red-700'}>{actualBalance >= 0 ? '+' : '-'} {formatNumber(Math.abs(actualBalance))}</span></div>;
-                        })()}
+                        <div className="text-xs font-black text-slate-800 mt-2">Current Balance: <span className={selectedDealer.balance >= 0 ? 'text-emerald-700' : 'text-red-700'}>{selectedDealer.balance >= 0 ? '+' : '-'} {formatNumber(Math.abs(selectedDealer.balance || 0))}</span></div>
                         <button onClick={() => setSelectedDealer(null)} className="mt-2 text-[10px] font-black uppercase text-blue-600 hover:underline">Change Dealer</button>
                       </div>
                     )}
