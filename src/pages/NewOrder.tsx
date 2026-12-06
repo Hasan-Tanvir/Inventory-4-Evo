@@ -7,8 +7,8 @@ import { api } from '@/services/api';
 import { formatNumber, generateInvoiceHtml, printDoc } from '@/utils/invoice-generator';
 import { getTodayISO } from '@/utils/date';
 import { showSuccess, showError } from '@/utils/toast';
-import { Dealer, Officer, Product, Order, Customization } from '@/types';
-import { Trash2, ChevronDown, ChevronUp, Plus, GripVertical, Download, FileText, X, RefreshCcw } from 'lucide-react';
+import { Dealer, Officer, Product, ProductVariant, ProductVariantGroup, ProductVariantSelection, Order, Customization } from '@/types';
+import { Trash2, ChevronDown, ChevronUp, Plus, GripVertical, Download, FileText, X, RefreshCcw, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors, DragEndEvent } from '@dnd-kit/core';
 import { arrayMove, SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy, useSortable } from '@dnd-kit/sortable';
@@ -21,11 +21,16 @@ const emptyItem = () => ({
   productName: '',
   version: '',
   variation: '',
+  legacyVariation: '',
+  variantId: '',
+  variantAttributes: {} as Record<string, string>,
+  variantSelections: [] as ProductVariantSelection[],
   quantity: 1,
   price: 0,
   total: 0,
   location: 'dhaka' as 'dhaka' | 'chittagong',
   commission: 0,
+  commissionAdjustment: 0,
   serials: '',
   basePrice: 0,
   baseCommissionPerUnit: 0,
@@ -33,6 +38,99 @@ const emptyItem = () => ({
 });
 
 type OrderItemRow = ReturnType<typeof emptyItem>;
+type OrderType = 'dealer' | 'retail';
+
+const getProductBasePrice = (product: Product, orderType: OrderType, quantity: number) => {
+  if (orderType === 'retail') return Number(product.retailPrice) || 0;
+  const slab = (product.slabs || []).find(candidate => quantity >= candidate.min && quantity <= candidate.max);
+  return slab ? Number(slab.price) || 0 : 0;
+};
+
+const getVariantOptionPrice = (variant: ProductVariant, orderType: OrderType) => orderType === 'retail'
+  ? Number(variant.retailPrice ?? variant.price) || 0
+  : Number(variant.dealerPrice ?? variant.price) || 0;
+
+const getVariantPriceCombinationAdjustment = (
+  product: Product,
+  selectedAttributes: Map<string, string>,
+  orderType: OrderType
+) => (product.variantPriceCombinations || []).reduce((total, combination) => {
+  const attributes = Object.entries(combination.attributes || {});
+  const matches = attributes.length >= 2
+    && attributes.every(([groupId, option]) => selectedAttributes.get(groupId) === option);
+  if (!matches) return total;
+  const adjustment = orderType === 'retail'
+    ? combination.retailAdjustment
+    : combination.dealerAdjustment;
+  return total + (Number(adjustment) || 0);
+}, 0);
+
+const summarizeVariantSelections = (
+  item: OrderItemRow,
+  product: Product,
+  selections: ProductVariantSelection[],
+  orderType: OrderType
+): OrderItemRow => {
+  const quantity = Number(item.quantity) || 1;
+  const basePrice = Number(item.basePrice) || 0;
+  const selectedAttributes = new Map<string, string>();
+  selections.forEach(selection => Object.entries(selection.attributes).forEach(([groupId, option]) => {
+    selectedAttributes.set(groupId, option);
+  }));
+  const combinationAdjustment = getVariantPriceCombinationAdjustment(product, selectedAttributes, orderType);
+  const price = Math.max(0,
+    basePrice
+    + selections.reduce((sum, selection) => sum + (Number(selection.price) || 0), 0)
+    + combinationAdjustment
+  );
+  const commissionAdjustment = selections.reduce((sum, selection) => sum + (Number(selection.commissionAdjustment) || 0), 0);
+  const commission = Math.max(0, (Number(product.commission) || 0) + commissionAdjustment) * quantity;
+  const variation = (product.variantGroups || [])
+    .map(group => selectedAttributes.get(group.id))
+    .filter((option): option is string => !!option)
+    .join(' ');
+
+  return {
+    ...item,
+    variantSelections: selections,
+    variantId: selections.length === 1 ? selections[0].variantId : '',
+    variantPriceMode: 'additive',
+    price,
+    total: quantity * price,
+    commission,
+    variation: [variation, item.legacyVariation].filter(Boolean).join(' / ')
+  };
+};
+
+const createVariantSelection = (
+  product: Product,
+  variant: ProductVariant,
+  quantity = 1,
+  orderType: OrderType = 'dealer'
+): ProductVariantSelection => ({
+  variantId: variant.id,
+  attributes: { ...variant.attributes },
+  label: Object.entries(variant.attributes)
+    .map(([, option]) => option)
+    .join(' '),
+  quantity,
+  price: getVariantOptionPrice(variant, orderType),
+  commission: Math.max(0, (Number(product.commission) || 0) + (Number(variant.commissionAdjustment) || 0)) * quantity,
+  commissionAdjustment: Number(variant.commissionAdjustment) || 0
+});
+
+interface SortableItemProps {
+  item: OrderItemRow;
+  index: number;
+  products: Product[];
+  orderType: 'dealer' | 'retail';
+  inventorySource: 'dhaka' | 'chittagong' | 'mixed';
+  updateItem: (index: number, field: keyof OrderItemRow, value: string | number) => void;
+  updateVariantAttribute: (index: number, groupId: string, value: string) => void;
+  updateIndependentVariant: (index: number, groupId: string, variantId: string) => void;
+  removeItem: (index: number) => void;
+  addItem: () => void;
+}
 
 const StockBadge = ({ dhaka, chittagong }: { dhaka: number; chittagong: number }) => (
   <div className="flex shrink-0 items-center gap-1 text-[9px] font-bold">
@@ -51,7 +149,92 @@ const StockBadge = ({ dhaka, chittagong }: { dhaka: number; chittagong: number }
   </div>
 );
 
-const SortableItem = ({ item, index, products, orderType, inventorySource, updateItem, removeItem, addItem, selectedProductIds }: any) => {
+interface VariantDropdownOption {
+  value: string;
+  label: string;
+  dhaka: number;
+  chittagong: number;
+  disabled?: boolean;
+}
+
+const VariantDropdown = ({
+  value,
+  options,
+  placeholder,
+  onChange,
+  disabled
+}: {
+  value: string;
+  options: VariantDropdownOption[];
+  placeholder: string;
+  onChange: (value: string) => void;
+  disabled?: boolean;
+}) => {
+  const [open, setOpen] = useState(false);
+  const selectedOption = options.find(option => option.value === value);
+
+  return (
+    <div className="relative min-w-0 flex-1">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-label={`${placeholder}${selectedOption ? `: ${selectedOption.label}` : ''}`}
+        disabled={disabled}
+        onClick={() => setOpen(current => !current)}
+        className={cn(
+          "flex w-full items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-left text-xs outline-none focus:border-blue-400 disabled:bg-slate-50",
+          selectedOption ? "border-emerald-300 bg-emerald-50/70" : "border-slate-200 bg-white"
+        )}
+      >
+        <span className={cn("min-w-0 truncate font-semibold", selectedOption ? "text-emerald-800" : "text-slate-500")}>
+          {selectedOption?.label || placeholder}
+        </span>
+        {selectedOption
+          ? <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+          : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />}
+      </button>
+      {open && (
+        <div className="absolute left-0 right-0 top-full z-[100] mt-1 max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white p-1 shadow-xl">
+          {value && (
+            <button
+              type="button"
+              onClick={() => {
+                onChange('');
+                setOpen(false);
+              }}
+              className="w-full rounded-md px-2 py-1.5 text-left text-xs text-slate-400 hover:bg-slate-50"
+            >
+              {placeholder}
+            </button>
+          )}
+          {options.map(option => (
+            <button
+              type="button"
+              key={option.value}
+              disabled={option.disabled}
+              onClick={() => {
+                onChange(option.value);
+                setOpen(false);
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span className="min-w-0 truncate text-sm font-semibold text-slate-800">{option.label}</span>
+              {option.value === value && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />}
+              <span className="flex shrink-0 items-center gap-1 text-[9px] font-medium">
+                <span className={option.dhaka > 0 ? 'text-emerald-700' : 'text-slate-400'}>DHK {option.dhaka}</span>
+                <span className="text-slate-300">/</span>
+                <span className={option.chittagong > 0 ? 'text-blue-700' : 'text-slate-400'}>CTG {option.chittagong}</span>
+              </span>
+            </button>
+          ))}
+          {!options.length && <div className="px-2 py-2 text-xs text-slate-400">No options available</div>}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const SortableItem = ({ item, index, products, orderType, inventorySource, updateItem, updateVariantAttribute, updateIndependentVariant, removeItem, addItem }: SortableItemProps) => {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: item.id });
   
   const style = {
@@ -61,9 +244,8 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
     opacity: isDragging ? 0.5 : 1,
   };
 
-  const productOptions = (Array.isArray(products) ? products : [])
-    .filter((p: any) => p && p.status === 'active' && (!selectedProductIds.includes(p.id) || p.id === item.productId));
-  const getDisplayName = (item: OrderItemRow) => item.version ? `${item.productName} ${item.version}` : item.productName;
+  const productOptions = products.filter(product => product.status === 'active');
+  const getDisplayName = (orderItem: OrderItemRow) => orderItem.version ? `${orderItem.productName} ${orderItem.version}` : orderItem.productName;
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [productInput, setProductInput] = useState(getDisplayName(item) || '');
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -81,8 +263,122 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
     boxShadow: '0 20px 40px rgba(15, 23, 42, 0.12)'
   });
 
-  const allProducts = Array.isArray(products) ? products : [];
-  const selectedProduct = item.productId ? allProducts.find((p: any) => p && p.id === item.productId) : null;
+  const selectedProduct = item.productId ? products.find(product => product.id === item.productId) : undefined;
+  const variantGroups: ProductVariantGroup[] = selectedProduct?.variantGroups || [];
+  const independentGroups = variantGroups.filter(group => group.independent);
+  const combinationGroups = variantGroups.filter(group => !group.independent);
+  const selectedVariants = item.variantSelections || [];
+  const selectedCombination = selectedVariants.find(selection =>
+    combinationGroups.length > 0
+    && combinationGroups.every(group => !!selection.attributes[group.id])
+    && Object.keys(selection.attributes).length === combinationGroups.length
+  );
+  const selectedGroupCount = variantGroups.filter(group =>
+    selectedVariants.some(selection => group.options.includes(selection.attributes[group.id]))
+    || group.options.includes(item.variantAttributes[group.id] || '')
+  ).length;
+  const allOptionsSelected = variantGroups.length > 0 && selectedGroupCount === variantGroups.length;
+
+  const renderVariantSelectors = (compact: boolean) => variantGroups.length
+    ? (
+      <div className={compact ? "space-y-1.5" : "space-y-2"}>
+        {independentGroups.map(group => {
+          const selection = selectedVariants.find(candidate => candidate.attributes[group.id]);
+          return (
+            <div className="flex items-center gap-1.5" key={group.id}>
+              <label className="w-16 shrink-0 truncate text-[9px] font-bold text-slate-500" title={group.name}>
+                {group.name}<span className="ml-0.5 text-red-500">*</span>
+              </label>
+              <VariantDropdown
+                value={selection?.attributes[group.id] || ''}
+                onChange={option => {
+                  const variant = selectedProduct?.variants?.find(candidate =>
+                    Object.keys(candidate.attributes).length === 1 && candidate.attributes[group.id] === option
+                  );
+                  updateIndependentVariant(index, group.id, variant?.id || '');
+                }}
+                disabled={!selectedProduct}
+                placeholder={`Select ${group.name}`}
+                options={group.options.map(option => {
+                  const variant = selectedProduct?.variants?.find(candidate =>
+                    Object.keys(candidate.attributes).length === 1 && candidate.attributes[group.id] === option
+                  );
+                  return {
+                    value: option,
+                    label: option,
+                    dhaka: Number(variant?.dhaka) || 0,
+                    chittagong: Number(variant?.chittagong) || 0,
+                    disabled: !variant
+                  };
+                })}
+              />
+            </div>
+          );
+        })}
+        {combinationGroups.map(group => {
+          const combinationVariants = (selectedProduct?.variants || []).filter(variant =>
+            combinationGroups.every(combinationGroup => !!variant.attributes[combinationGroup.id])
+            && Object.keys(variant.attributes).length === combinationGroups.length
+          );
+          return (
+            <div key={group.id}>
+              <label className="mt-1 block text-[9px] font-bold text-slate-500">
+                {group.name} · Combination<span className="ml-0.5 text-red-500">*</span>
+              </label>
+              <VariantDropdown
+                value={selectedCombination?.attributes[group.id] || item.variantAttributes[group.id] || ''}
+                onChange={option => updateVariantAttribute(index, group.id, option)}
+                disabled={!selectedProduct}
+                placeholder={`Select ${group.name}`}
+                options={[...new Set(combinationVariants.map(variant => variant.attributes[group.id]))].map(option => {
+                  const matchingVariant = combinationVariants.find(variant => {
+                    if (variant.attributes[group.id] !== option) return false;
+                    return combinationGroups.every(otherGroup =>
+                      otherGroup.id === group.id
+                      || !selectedCombination?.attributes[otherGroup.id]
+                      || variant.attributes[otherGroup.id] === selectedCombination.attributes[otherGroup.id]
+                    );
+                  }) || combinationVariants.find(variant => variant.attributes[group.id] === option);
+                  return {
+                    value: option,
+                    label: option,
+                    dhaka: Number(matchingVariant?.dhaka) || 0,
+                    chittagong: Number(matchingVariant?.chittagong) || 0
+                  };
+                })}
+              />
+            </div>
+          );
+        })}
+        <div className={cn(
+          "flex items-center gap-1 text-[9px] font-bold",
+          allOptionsSelected ? "text-emerald-700" : "text-amber-700"
+        )}>
+          {allOptionsSelected ? <Check className="h-3 w-3" /> : <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />}
+          Options selected: {selectedGroupCount}/{variantGroups.length}
+        </div>
+      </div>
+    )
+    : null;
+
+  const renderLegacyVariationSelector = (compact: boolean) => selectedProduct?.variations?.length
+    ? (
+      <select
+        value={item.legacyVariation || (!variantGroups.length ? item.variation : '')}
+        onChange={e => updateItem(index, 'legacyVariation', e.target.value)}
+        disabled={!selectedProduct}
+        className={cn(
+          "w-full border border-slate-200 bg-white rounded-lg outline-none focus:border-blue-400 disabled:bg-slate-50",
+          compact ? "mt-1 px-2 py-1.5 text-xs" : "mt-1.5 px-3 py-1.5 text-xs"
+        )}
+        aria-label="Legacy order variation (optional)"
+      >
+        <option value="">No legacy variation</option>
+        {(selectedProduct.variations || []).map(variation => <option key={variation} value={variation}>{variation}</option>)}
+        {item.legacyVariation && !(selectedProduct.variations || []).includes(item.legacyVariation) && <option value={item.legacyVariation}>{item.legacyVariation} (previously saved)</option>}
+      </select>
+    )
+    : null;
 
   const updateDropdownPosition = () => {
     // Inline absolute dropdown does not need runtime repositioning.
@@ -97,10 +393,9 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
   }, [showSuggestions]);
 
   const productQuery = productInput.trim().toLowerCase();
-  const matchingProducts = (Array.isArray(productOptions) ? productOptions : [])
-    .filter((p: any) => {
-      if (!p) return false;
-      const fullName = `${p.name}${p.version ? ` ${p.version}` : ''}`.toLowerCase();
+  const matchingProducts = productOptions
+    .filter(product => {
+      const fullName = `${product.name}${product.version ? ` ${product.version}` : ''}`.toLowerCase();
       return productQuery === '' ? true : fullName.includes(productQuery);
     });
 
@@ -122,7 +417,7 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
     }, 150);
   };
 
-  const selectProduct = (product: any) => {
+  const selectProduct = (product: Product) => {
     const fullName = `${product.name}${product.version ? ` ${product.version}` : ''}`;
     setProductInput(fullName);
     setShowSuggestions(false);
@@ -140,7 +435,7 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
         <div className="relative">
           <div className="flex items-center justify-between mb-1.5 gap-2">
             <label className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Product Description</label>
-            {selectedProduct && (
+            {selectedProduct && !selectedProduct.variantGroups?.length && (
               <StockBadge dhaka={selectedProduct.dhaka || 0} chittagong={selectedProduct.chittagong || 0} />
             )}
           </div>
@@ -154,18 +449,12 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
             className="w-full border border-slate-200 bg-slate-50/50 px-3 py-2 text-sm font-bold rounded-xl outline-none focus:bg-white focus:border-blue-400 focus:ring-4 focus:ring-blue-500/5 transition-all"
             placeholder="Search products..."
           />
-          <input
-            type="text"
-            value={item.variation}
-            onChange={e => updateItem(index, 'variation', e.target.value)}
-            className="mt-1.5 w-full border border-slate-200 bg-white px-3 py-1.5 text-xs rounded-lg outline-none focus:border-blue-400"
-            placeholder="Order variation (optional)"
-            aria-label="Order variation (optional)"
-          />
+          {renderVariantSelectors(false)}
+          {renderLegacyVariationSelector(false)}
           {showSuggestions && (
             <div style={dropdownStyle} onMouseDown={e => e.preventDefault()}>
               <div className="max-h-72 overflow-y-auto">
-                {(Array.isArray(matchingProducts) ? matchingProducts : []).length ? (Array.isArray(matchingProducts) ? matchingProducts : []).map((product: any) => (
+                {matchingProducts.length ? matchingProducts.map(product => (
                 <button
                   key={product.id}
                   type="button"
@@ -174,7 +463,9 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
                   className="w-full px-4 py-2.5 text-left text-sm text-slate-700 hover:bg-blue-50 border-b border-slate-50 last:border-0 transition-colors"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <StockBadge dhaka={product.dhaka || 0} chittagong={product.chittagong || 0} />
+                    {!product.variantGroups?.length && (
+                      <StockBadge dhaka={product.dhaka || 0} chittagong={product.chittagong || 0} />
+                    )}
                     <div className="min-w-0 flex-1">
                       <div className="whitespace-normal break-words font-bold leading-snug text-slate-900">{product.name}</div>
                       {product.version && <div className="whitespace-normal break-words text-[10px] text-slate-500 uppercase font-black">{product.version}</div>}
@@ -190,23 +481,27 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
         </div>
         <div>
           <label className="block text-[10px] font-black uppercase text-slate-400 mb-1.5 tracking-wider">Qty</label>
-          <input type="number" value={item.quantity} onChange={e => updateItem(index, 'quantity', Number(e.target.value))} className="w-full border border-slate-200 bg-slate-50/50 px-2 py-2 text-sm font-black rounded-xl text-center outline-none focus:bg-white focus:border-blue-400 transition-all" />
+        {variantGroups.length
+          ? <input type="number" min="1" value={item.quantity} onChange={e => updateItem(index, 'quantity', Number(e.target.value))} className="w-full border border-slate-200 bg-slate-50/50 px-2 py-2 text-sm font-black rounded-xl text-center outline-none focus:bg-white focus:border-blue-400 transition-all" />
+          : <input type="number" value={item.quantity} onChange={e => updateItem(index, 'quantity', Number(e.target.value))} className="w-full border border-slate-200 bg-slate-50/50 px-2 py-2 text-sm font-black rounded-xl text-center outline-none focus:bg-white focus:border-blue-400 transition-all" />}
         </div>
         <div>
-          <label className="block text-[10px] font-black uppercase text-slate-400 mb-1.5 tracking-wider text-right">Unit Price</label>
-          <input 
-            type="number" 
-            value={item.price} 
-            onChange={e => updateItem(index, 'price', Number(e.target.value))} 
-            onKeyDown={e => e.key === 'Enter' && (e.preventDefault(), addItem())}
-            className={cn("w-full border px-3 py-2 text-sm font-black rounded-xl text-right outline-none focus:ring-4 transition-all", item.priceIncrease > 0 ? "bg-emerald-50 border-emerald-200 focus:ring-emerald-500/5" : "bg-slate-50/50 border-slate-200 focus:bg-white focus:ring-blue-500/5")} 
-          />
+        <label className="block text-[10px] font-black uppercase text-slate-400 mb-1.5 tracking-wider text-right">Unit Price</label>
+        {variantGroups.length
+          ? <input type="number" min="0" value={item.price} onChange={e => updateItem(index, 'price', Number(e.target.value))} className="w-full border border-slate-200 bg-slate-50/50 px-3 py-2 text-sm font-black rounded-xl text-right outline-none focus:bg-white focus:border-blue-400 transition-all" />
+          : <input
+          type="number"
+          value={item.price}
+          onChange={e => updateItem(index, 'price', Number(e.target.value))}
+          onKeyDown={e => e.key === 'Enter' && (e.preventDefault(), addItem())}
+          className={cn("w-full border px-3 py-2 text-sm font-black rounded-xl text-right outline-none focus:ring-4 transition-all", item.priceIncrease > 0 ? "bg-emerald-50 border-emerald-200 focus:ring-emerald-500/5" : "bg-slate-50/50 border-slate-200 focus:bg-white focus:ring-blue-500/5")}
+        />}
         </div>
         <div>
           <label className="block text-[10px] font-black uppercase text-slate-400 mb-1.5 tracking-wider text-right">Branch</label>
           <select
             value={inventorySource === 'mixed' ? item.location : inventorySource}
-            onChange={e => updateItem(index, 'location', e.target.value as any)}
+            onChange={e => updateItem(index, 'location', e.target.value as 'dhaka' | 'chittagong')}
             disabled={inventorySource !== 'mixed'}
             className="w-full border border-slate-200 bg-slate-50/50 px-2 py-2 text-xs font-black rounded-xl text-right outline-none focus:bg-white transition-all appearance-none cursor-pointer"
           >
@@ -217,7 +512,9 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
         {orderType === 'dealer' && (
           <div>
             <label className="block text-[10px] font-black uppercase text-slate-400 mb-1.5 tracking-wider text-right">Com.</label>
-            <input type="number" value={item.commission} onChange={e => updateItem(index, 'commission', Number(e.target.value))} className="w-full border border-slate-200 bg-slate-50/50 px-2 py-2 text-sm font-black rounded-xl text-right outline-none focus:bg-white transition-all" />
+            {variantGroups.length
+              ? <div className="rounded-xl border border-slate-100 bg-slate-50 px-2 py-2 text-right text-sm font-black">{formatNumber(item.commission)}</div>
+              : <input type="number" value={item.commission} onChange={e => updateItem(index, 'commission', Number(e.target.value))} className="w-full border border-slate-200 bg-slate-50/50 px-2 py-2 text-sm font-black rounded-xl text-right outline-none focus:bg-white transition-all" />}
           </div>
         )}
         <div>
@@ -237,7 +534,7 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
       <div className="md:hidden space-y-2">
         <div className="flex items-center justify-between gap-2 px-0.5">
           <span className="text-[8px] font-black uppercase text-slate-400 tracking-wider">Product</span>
-          {selectedProduct && (
+          {selectedProduct && !selectedProduct.variantGroups?.length && (
             <StockBadge dhaka={selectedProduct.dhaka || 0} chittagong={selectedProduct.chittagong || 0} />
           )}
         </div>
@@ -262,7 +559,7 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
         {showSuggestions && (
           <div className="relative overflow-visible">
             <div style={dropdownStyle} onMouseDown={e => e.preventDefault()}>
-              {(Array.isArray(matchingProducts) ? matchingProducts : []).length ? (Array.isArray(matchingProducts) ? matchingProducts : []).map((product: any) => (
+              {matchingProducts.length ? matchingProducts.map(product => (
                 <button
                   key={product.id}
                   type="button"
@@ -271,7 +568,9 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
                   className="w-full px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-100 whitespace-normal break-words"
                 >
                   <div className="flex items-start gap-2">
-                    <StockBadge dhaka={product.dhaka || 0} chittagong={product.chittagong || 0} />
+                    {!product.variantGroups?.length && (
+                      <StockBadge dhaka={product.dhaka || 0} chittagong={product.chittagong || 0} />
+                    )}
                     <div className="min-w-0 flex-1">
                       <div className="whitespace-normal break-words font-medium leading-snug">{product.name}</div>
                       {product.version && <div className="whitespace-normal break-words text-xs text-slate-500">{product.version}</div>}
@@ -285,25 +584,28 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
           </div>
         )}
 
-        <div>
-          <label className="block text-[8px] font-black uppercase text-slate-400 mb-0.5">Variation (optional)</label>
-          <input
-            type="text"
-            value={item.variation}
-            onChange={e => updateItem(index, 'variation', e.target.value)}
-            className="w-full border border-slate-200 bg-white px-2 py-1.5 text-xs rounded-lg outline-none"
-            placeholder="Variation name"
-          />
-        </div>
+        {(variantGroups.length > 0 || selectedProduct?.variations?.length > 0) && (
+          <div>
+            <label className="block text-[8px] font-black uppercase text-slate-400 mb-0.5">
+              {variantGroups.length ? 'Product Options' : 'Variation (optional)'}
+            </label>
+            {renderVariantSelectors(true)}
+            {renderLegacyVariationSelector(true)}
+          </div>
+        )}
 
         <div className={cn("grid gap-2", orderType === 'dealer' ? "grid-cols-4" : "grid-cols-3")}>
           <div>
             <label className="block text-[8px] font-black uppercase text-slate-400 mb-0.5">Qty</label>
-            <input type="number" value={item.quantity} onChange={e => updateItem(index, 'quantity', Number(e.target.value))} className="w-full border border-slate-200 bg-white px-2 py-1 text-xs rounded-lg text-center outline-none" />
+            {variantGroups.length
+              ? <input type="number" min="1" value={item.quantity} onChange={e => updateItem(index, 'quantity', Number(e.target.value))} className="w-full border border-slate-200 bg-white px-2 py-1 text-xs rounded-lg text-center outline-none" />
+              : <input type="number" value={item.quantity} onChange={e => updateItem(index, 'quantity', Number(e.target.value))} className="w-full border border-slate-200 bg-white px-2 py-1 text-xs rounded-lg text-center outline-none" />}
           </div>
           <div>
-            <label className="block text-[8px] font-black uppercase text-slate-400 mb-0.5 text-right">Price</label>
-            <input
+            <label className="block text-[8px] font-black uppercase text-slate-400 mb-0.5 text-right">Unit Price</label>
+            {variantGroups.length
+              ? <input type="number" min="0" value={item.price} onChange={e => updateItem(index, 'price', Number(e.target.value))} className="w-full border border-slate-200 bg-white px-2 py-1 text-xs rounded-lg text-right outline-none" />
+              : <input
               type="number"
               value={item.price}
               onChange={e => updateItem(index, 'price', Number(e.target.value))}
@@ -312,13 +614,13 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
                 "w-full border px-2 py-1 text-xs rounded-lg text-right outline-none",
                 item.priceIncrease > 0 ? "bg-emerald-50 border-emerald-200" : "bg-white border-slate-200"
               )}
-            />
+            />}
           </div>
           <div>
             <label className="block text-[8px] font-black uppercase text-slate-400 mb-0.5 text-right">Source</label>
             <select
               value={inventorySource === 'mixed' ? item.location : inventorySource}
-              onChange={e => updateItem(index, 'location', e.target.value as any)}
+              onChange={e => updateItem(index, 'location', e.target.value as 'dhaka' | 'chittagong')}
               disabled={inventorySource !== 'mixed'}
               className="w-full border border-slate-200 bg-white px-2 py-1 text-xs rounded-lg text-right outline-none"
             >
@@ -329,7 +631,9 @@ const SortableItem = ({ item, index, products, orderType, inventorySource, updat
           {orderType === 'dealer' && (
             <div>
               <label className="block text-[8px] font-black uppercase text-slate-400 mb-0.5 text-right">Comm.</label>
-              <input type="number" value={item.commission} onChange={e => updateItem(index, 'commission', Number(e.target.value))} className="w-full border border-slate-200 bg-white px-2 py-1 text-xs rounded-lg text-right outline-none" />
+              {variantGroups.length
+                ? <div className="rounded-lg border border-slate-100 bg-slate-50 px-2 py-1 text-right text-xs font-bold">{formatNumber(item.commission)}</div>
+                : <input type="number" value={item.commission} onChange={e => updateItem(index, 'commission', Number(e.target.value))} className="w-full border border-slate-200 bg-white px-2 py-1 text-xs rounded-lg text-right outline-none" />}
             </div>
           )}
         </div>
@@ -536,24 +840,78 @@ export default function NewOrder() {
     setItems((Array.isArray(ord.items) ? ord.items : []).map(item => {
       const allProducts = Array.isArray(effectiveProducts) ? effectiveProducts : [];
       const product = allProducts.find(p => p && p.id === item.productId);
-      const retailPrice = product?.retailPrice ?? (item.basePrice || item.price || 0);
-      const commissionPerUnit = product ? product.commission : Number(item.commission || 0) / (item.quantity || 1);
-      return {
+      const variant = product?.variants?.find(candidate => candidate.id === item.variantId);
+      const savedUnitPrice = Number(item.price) || 0;
+      const savedBasePrice = Number(item.basePrice);
+      const basePrice = item.basePrice !== undefined
+        ? savedBasePrice
+        : product
+          ? getProductBasePrice(product, ord.type || 'dealer', Number(item.quantity) || 1)
+          : savedUnitPrice;
+      let variantSelections = item.variantSelections?.length
+        ? item.variantSelections.map(selection => ({
+            ...selection,
+            label: Object.values(selection.attributes).join(' '),
+            price: item.variantPriceMode === 'additive'
+              ? Number(selection.price) || 0
+              : Math.max(0, (Number(selection.price) || 0) - basePrice),
+            quantity: Number(item.quantity) || 1
+          }))
+        : variant
+          ? [{
+              ...createVariantSelection(product!, variant, item.quantity || 1, ord.type || 'dealer'),
+              price: Math.max(0, (Number(item.price) || 0) - basePrice),
+              commission: Number(item.commission) || 0,
+              commissionAdjustment: Number(item.commissionAdjustment ?? variant.commissionAdjustment) || 0
+            }]
+          : [];
+      if (item.variantPriceMode !== 'additive' && variantSelections.length) {
+        const targetAddons = Math.max(0, savedUnitPrice - basePrice);
+        const currentAddons = variantSelections.reduce((sum, selection) => sum + selection.price, 0);
+        if (currentAddons > 0) {
+          variantSelections = variantSelections.map(selection => ({
+            ...selection,
+            price: selection.price * targetAddons / currentAddons
+          }));
+        } else if (targetAddons > 0) {
+          variantSelections = variantSelections.map((selection, selectionIndex) => ({
+            ...selection,
+            price: selectionIndex === 0 ? targetAddons : 0
+          }));
+        }
+      }
+      const catalogBasePrice = product
+        ? getProductBasePrice(product, ord.type || 'dealer', Number(item.quantity) || 1)
+        : item.basePrice || item.price || 0;
+      const commissionPerUnit = variant
+        ? Math.max(0, (Number(product?.commission) || 0) + (Number(variant.commissionAdjustment) || 0))
+        : product && !item.variantId
+          ? product.commission
+          : Number(item.commission || 0) / (item.quantity || 1);
+      const row: OrderItemRow = {
         id: Math.random().toString(36).substr(2, 9),
         productId: item.productId,
         productName: item.productName,
         version: item.version || '',
         variation: item.variation || '',
+        variantId: item.variantId || '',
+        variantAttributes: item.variantAttributes || {},
+        variantSelections,
+        legacyVariation: item.variantId ? '' : (item.variation || ''),
         quantity: item.quantity || 1,
         price: item.price || 0,
         total: item.total || 0,
         location: item.location || 'dhaka',
         commission: item.commission, // Preserve the edited commission value
+        commissionAdjustment: Number(item.commissionAdjustment ?? variant?.commissionAdjustment) || 0,
         serials: (Array.isArray(item.serialNumbers) ? item.serialNumbers : []).join(', '),
-        basePrice: retailPrice,
+        basePrice,
         baseCommissionPerUnit: commissionPerUnit,
-        priceIncrease: Math.max(0, (item.price || 0) - retailPrice),
+        priceIncrease: Math.max(0, (item.price || 0) - catalogBasePrice),
       };
+      return product?.variantGroups?.length
+        ? summarizeVariantSelections(row, product, variantSelections, ord.type || 'dealer')
+        : row;
     }));
   };
 
@@ -585,23 +943,41 @@ export default function NewOrder() {
       if (idx !== index) return item;
       const updated = { ...item, [field]: value } as OrderItemRow;
 
+      if (field === 'legacyVariation') {
+        const groupLabel = (products.find(product => product.id === updated.productId)?.variantGroups || [])
+          .map(group => `${group.name}: ${updated.variantAttributes[group.id] || ''}`)
+          .filter(label => !label.endsWith(': '))
+          .join(' / ');
+        const selectedOptionLabels = (updated.variantSelections || [])
+          .map(selection => selection.label)
+          .filter((label): label is string => !!label)
+          .join(', ');
+        updated.legacyVariation = String(value);
+        updated.variation = [selectedOptionLabels || groupLabel, String(value)].filter(Boolean).join(' / ');
+      } else if (field === 'variation') {
+        updated.legacyVariation = String(value);
+      }
+
       if (field === 'productId' || field === 'productName') {
         const allProducts = Array.isArray(products) ? products : [];
         const product = field === 'productId'
           ? allProducts.find(p => p && p.id === value)
           : allProducts.find(p => p && `${p.name}${p.version ? ` ${p.version}` : ''}`.toLowerCase() === String(value).toLowerCase().trim());
         if (product) {
+          if (field === 'productId' && product.id !== item.productId) {
+            updated.variation = '';
+            updated.legacyVariation = '';
+            updated.variantId = '';
+            updated.variantAttributes = {};
+            updated.variantSelections = [];
+            updated.commissionAdjustment = 0;
+          }
           updated.productId = product.id;
           updated.productName = product.name;
           updated.version = product.version || '';
           const qty = Number(updated.quantity) || 1;
-          if (orderType === 'retail') {
-            updated.price = product.retailPrice || 0;
-          } else {
-            const slab = (Array.isArray(product.slabs) ? product.slabs : []).find(s => s && qty >= s.min && qty <= s.max);
-            updated.price = slab ? slab.price : product.retailPrice || 0;
-          }
-          updated.basePrice = product.retailPrice;
+          updated.price = getProductBasePrice(product, orderType, qty);
+          updated.basePrice = updated.price;
           updated.baseCommissionPerUnit = product.commission || 0;
           updated.total = qty * updated.price;
           updated.commission = (product.commission || 0) * qty;
@@ -612,24 +988,126 @@ export default function NewOrder() {
       if (field === 'quantity' || field === 'price') {
         const qty = Number(updated.quantity) || 0;
         let price = Number(updated.price) || 0;
-        if (field === 'quantity' && orderType === 'dealer') {
-          const allProducts = Array.isArray(products) ? products : [];
-          const product = allProducts.find(p => p && p.id === updated.productId);
-          if (product) {
-            const slab = (Array.isArray(product.slabs) ? product.slabs : []).find(s => s && qty >= s.min && qty <= s.max);
-            if (slab) {
-              price = slab.price;
-              updated.price = slab.price;
-            }
-          }
+        const allProducts = Array.isArray(products) ? products : [];
+        const product = allProducts.find(p => p && p.id === updated.productId);
+        if (product?.variantGroups?.length) {
+          const optionPrice = (updated.variantSelections || []).reduce((sum, selection) => sum + (Number(selection.price) || 0), 0);
+          const selectedAttributes = new Map<string, string>();
+          (updated.variantSelections || []).forEach(selection => Object.entries(selection.attributes).forEach(([groupId, option]) => {
+            selectedAttributes.set(groupId, option);
+          }));
+          const combinationAdjustment = getVariantPriceCombinationAdjustment(product, selectedAttributes, orderType);
+          const basePrice = field === 'price'
+            ? Math.max(0, (Number(value) || 0) - optionPrice - combinationAdjustment)
+            : getProductBasePrice(product, orderType, qty);
+          const selectionQuantity = Math.max(1, qty);
+          const selections = (updated.variantSelections || []).map(selection => ({
+            ...selection,
+            quantity: selectionQuantity
+          }));
+          const recalculated = summarizeVariantSelections(
+            { ...updated, quantity: qty, basePrice },
+            product,
+            selections,
+            orderType
+          );
+          return {
+            ...recalculated,
+            priceIncrease: 0,
+            baseCommissionPerUnit: Number(product.commission) || 0
+          };
+        }
+        const variant = product?.variants?.find(candidate => candidate.id === updated.variantId);
+        if (variant) {
+          price = getVariantOptionPrice(variant, orderType);
+          updated.price = price;
+        } else if (field === 'quantity' && product) {
+          price = getProductBasePrice(product, orderType, qty);
+          updated.price = price;
+          updated.basePrice = price;
         }
         updated.total = qty * price;
         const priceIncrease = Math.max(0, price - (updated.basePrice || 0));
         updated.priceIncrease = priceIncrease;
-        updated.commission = (updated.baseCommissionPerUnit || 0) * qty;
+        updated.baseCommissionPerUnit = variant
+          ? Math.max(0, (Number(product?.commission) || 0) + (Number(variant.commissionAdjustment) || 0))
+          : Number(product?.commission) || updated.baseCommissionPerUnit || 0;
+        updated.commission = updated.baseCommissionPerUnit * qty;
       }
 
       return updated;
+    }));
+  };
+
+  const updateVariantAttribute = (index: number, groupId: string, value: string) => {
+    setItems(prev => prev.map((item, itemIndex) => {
+      if (itemIndex !== index) return item;
+      const product = products.find(candidate => candidate.id === item.productId);
+      if (!product) return item;
+      const combinationGroups = (product.variantGroups || []).filter(group => !group.independent);
+      const combinationGroupIds = combinationGroups.map(group => group.id);
+      const variantAttributes = { ...item.variantAttributes };
+      if (value) variantAttributes[groupId] = value;
+      else delete variantAttributes[groupId];
+      const completeSelection = combinationGroups.every(group => !!variantAttributes[group.id]);
+      const variant = completeSelection
+        ? product.variants?.find(candidate =>
+            Object.keys(candidate.attributes).length === combinationGroupIds.length
+            && combinationGroups.every(group => candidate.attributes[group.id] === variantAttributes[group.id])
+          )
+        : undefined;
+      const currentSelections = (item.variantSelections || []).filter(selection =>
+        !combinationGroupIds.some(combinationGroupId => selection.attributes[combinationGroupId])
+      );
+      if (variant) currentSelections.push(createVariantSelection(product, variant, Number(item.quantity) || 1, orderType));
+      const updated = summarizeVariantSelections(item, product, currentSelections, orderType);
+      return {
+        ...updated,
+        variantAttributes,
+        basePrice: Number(item.basePrice) || getProductBasePrice(product, orderType, Number(item.quantity) || 1),
+        priceIncrease: 0
+      };
+    }));
+  };
+
+  const updateIndependentVariant = (index: number, groupId: string, variantId: string) => {
+    setItems(prev => prev.map((item, itemIndex) => {
+      if (itemIndex !== index) return item;
+      const product = products.find(candidate => candidate.id === item.productId);
+      if (!product) return item;
+      const currentSelections = (item.variantSelections || []).filter(selection =>
+        !selection.attributes[groupId]
+      );
+      const variant = product.variants?.find(candidate => candidate.id === variantId);
+      if (variant) currentSelections.push(createVariantSelection(product, variant, Number(item.quantity) || 1, orderType));
+      return summarizeVariantSelections(item, product, currentSelections, orderType);
+    }));
+  };
+
+  const changeOrderType = (nextType: OrderType) => {
+    setOrderType(nextType);
+    setItems(prev => prev.map(item => {
+      const product = products.find(candidate => candidate.id === item.productId);
+      if (!product) return item;
+      const basePrice = getProductBasePrice(product, nextType, Number(item.quantity) || 1);
+      if (product.variantGroups?.length) {
+        const selections = (item.variantSelections || []).map(selection => {
+          const variant = product.variants?.find(candidate => candidate.id === selection.variantId);
+          return variant
+            ? createVariantSelection(product, variant, Number(item.quantity) || 1, nextType)
+            : { ...selection, quantity: Number(item.quantity) || 1 };
+        });
+        return summarizeVariantSelections({ ...item, basePrice }, product, selections, nextType);
+      }
+      const variant = product.variants?.find(candidate => candidate.id === item.variantId);
+      const price = variant ? getVariantOptionPrice(variant, nextType) : basePrice;
+      return {
+        ...item,
+        basePrice,
+        price,
+        total: (Number(item.quantity) || 0) * price,
+        priceIncrease: Math.max(0, price - basePrice)
+      };
     }));
   };
 
@@ -659,6 +1137,48 @@ export default function NewOrder() {
     if (orderType === 'dealer' && !selectedDealer) return showError('Select a dealer');
     if (orderType === 'retail' && !customerName.trim()) return showError('Enter customer name');
     if (!filledItems.length) return showError('Add at least one item');
+    if (filledItems.some(item => !Number.isFinite(Number(item.quantity)) || Number(item.quantity) <= 0)) {
+      return showError('Every order item must have a quantity greater than zero.');
+    }
+    for (const item of filledItems) {
+      const product = products.find(candidate => candidate.id === item.productId);
+      const groups = product?.variantGroups || [];
+      if (!product || !groups.length) continue;
+
+      const selections = item.variantSelections || [];
+      const missingGroups = groups.filter(group =>
+        !selections.some(selection => group.options.includes(selection.attributes[group.id]))
+      );
+      if (missingGroups.length) {
+        return showError(`Select every option for "${product.name}" before placing the order. Missing: ${missingGroups.map(group => group.name).join(', ')}.`);
+      }
+
+      const independentGroups = groups.filter(group => group.independent);
+      const invalidIndependentSelection = independentGroups.some(group => {
+        const selection = selections.find(candidate => candidate.attributes[group.id]);
+        const variant = product.variants?.find(candidate => candidate.id === selection?.variantId);
+        return !variant
+          || Object.keys(variant.attributes).length !== 1
+          || variant.attributes[group.id] !== selection?.attributes[group.id];
+      });
+      const combinationGroups = groups.filter(group => !group.independent);
+      const combinationSelection = combinationGroups.length
+        ? selections.find(selection =>
+            Object.keys(selection.attributes).length === combinationGroups.length
+            && combinationGroups.every(group => group.options.includes(selection.attributes[group.id]))
+          )
+        : undefined;
+      const combinationVariant = combinationSelection
+        ? product.variants?.find(candidate => candidate.id === combinationSelection.variantId)
+        : undefined;
+      const invalidCombinationSelection = combinationGroups.length > 0
+        && (!combinationVariant || combinationGroups.some(group =>
+          combinationVariant.attributes[group.id] !== combinationSelection?.attributes[group.id]
+        ));
+      if (invalidIndependentSelection || invalidCombinationSelection) {
+        return showError(`One or more selected options for "${product.name}" are unavailable. Please choose them again.`);
+      }
+    }
 
     setSaving(true);
     const shouldSaveAsQuote = forceQuote || (isQuote && !editOrderId);
@@ -680,24 +1200,118 @@ export default function NewOrder() {
     // Check stock availability
     if (!shouldSaveAsQuote) {
       const allProducts = Array.isArray(products) ? products : [];
+      const originalOrder = editOrderId ? orders.find(o => o.id === editOrderId) : undefined;
+      const baseRequirements = new Map<string, { product: Product; location: 'dhaka' | 'chittagong'; quantity: number }>();
+      const variantRequirements = new Map<string, {
+        product: Product;
+        variantId: string;
+        location: 'dhaka' | 'chittagong';
+        quantity: number;
+      }>();
       for (const item of filledItems) {
         const product = allProducts.find(p => p.id === item.productId);
         if (product) {
-          const location = inventorySource === 'mixed' ? item.location : inventorySource;
-          const available = location === 'dhaka' ? (product.dhaka || 0) : (product.chittagong || 0);
-          
-          // If editing an approved order, we need to account for current quantity already reserved
-          let reservedQty = 0;
-          if (editOrderId && originalOrderStatus === 'approved' && !originalIsQuote) {
-            const originalOrder = orders.find(o => o.id === editOrderId);
-            const originalItem = originalOrder?.items.find(i => i.productId === item.productId && i.location === location);
-            reservedQty = originalItem?.quantity || 0;
+          const itemLocation = inventorySource === 'mixed' ? item.location : inventorySource;
+          const location = itemLocation;
+          const itemSelections = item.variantSelections || [];
+          if (!product.variantGroups?.length && !itemSelections.length && !item.variantId) {
+            const baseKey = `${product.id}:${location}`;
+            const baseRequirement = baseRequirements.get(baseKey);
+            baseRequirements.set(baseKey, {
+              product,
+              location,
+              quantity: (baseRequirement?.quantity || 0) + (Number(item.quantity) || 0)
+            });
+          }
+          const requiredCombinationGroups = (product.variantGroups || []).filter(group => !group.independent);
+          const hasCombinationSelection = itemSelections.length
+            ? itemSelections.some(selection =>
+                requiredCombinationGroups.length > 0
+                && requiredCombinationGroups.every(group => !!selection.attributes[group.id])
+                && Object.keys(selection.attributes).length === requiredCombinationGroups.length
+              )
+            : !!item.variantId;
+          if (product.variantGroups?.length && !itemSelections.length && !item.variantId) {
+            const unchangedLegacyItem = originalOrder?.items.some(originalItem =>
+              originalItem.productId === item.productId
+              && !originalItem.variantId
+              && !originalItem.variantSelections?.length
+              && originalItem.variation === item.variation
+              && originalItem.location === location
+            );
+            if (!unchangedLegacyItem) {
+              setSaving(false);
+              return showError(`Select all options for "${item.productName}".`);
+            }
+          }
+          if (requiredCombinationGroups.length && itemSelections.length && !hasCombinationSelection) {
+            setSaving(false);
+            return showError(`Select all combined options for "${item.productName}".`);
           }
 
-          if (item.quantity > (available + reservedQty)) {
-            setSaving(false);
-            return showError(`Insufficient quantity in ${location === 'dhaka' ? 'Dhaka' : 'Chittagong'} for "${item.productName}". Available: ${available + reservedQty}`);
+          const selectedVariantQuantities = itemSelections.length
+            ? itemSelections.map(selection => ({ variantId: selection.variantId, quantity: selection.quantity }))
+            : item.variantId ? [{ variantId: item.variantId, quantity: item.quantity }] : [];
+          for (const selection of selectedVariantQuantities) {
+            const variant = product.variants?.find(candidate => candidate.id === selection.variantId);
+            if (!variant) {
+              setSaving(false);
+              return showError(`The selected option for "${item.productName}" is no longer available. Refresh the product options and try again.`);
+            }
+            const variantKey = `${product.id}:${variant.id}:${location}`;
+            const variantRequirement = variantRequirements.get(variantKey);
+            variantRequirements.set(variantKey, {
+              product,
+              variantId: variant.id,
+              location,
+              quantity: (variantRequirement?.quantity || 0) + (Number(selection.quantity) || 0)
+            });
           }
+        }
+      }
+
+      for (const requirement of baseRequirements.values()) {
+        const { product, location, quantity } = requirement;
+        const available = location === 'dhaka' ? (product.dhaka || 0) : (product.chittagong || 0);
+        const reservedQty = originalOrderStatus === 'approved' && !originalIsQuote
+          ? (originalOrder?.items || [])
+              .filter(originalItem =>
+                originalItem.productId === product.id
+                && originalItem.location === location
+              )
+              .reduce((sum, originalItem) => sum + (Number(originalItem.quantity) || 0), 0)
+          : 0;
+        if (quantity > available + reservedQty) {
+          setSaving(false);
+          return showError(`Insufficient quantity in ${location === 'dhaka' ? 'Dhaka' : 'Chittagong'} for "${product.name}". Available: ${available + reservedQty}`);
+        }
+      }
+
+      for (const requirement of variantRequirements.values()) {
+        const { product, variantId, location, quantity } = requirement;
+        const variant = product.variants?.find(candidate => candidate.id === variantId);
+        if (!variant) continue;
+        const available = Number(variant[location]) || 0;
+        const reservedQty = originalOrderStatus === 'approved' && !originalIsQuote
+          ? (originalOrder?.items || [])
+              .filter(originalItem =>
+                originalItem.productId === product.id
+                && originalItem.location === location
+              )
+              .reduce((sum, originalItem) => {
+                const selections = originalItem.variantSelections?.length
+                  ? originalItem.variantSelections
+                  : originalItem.variantId
+                    ? [{ variantId: originalItem.variantId, quantity: originalItem.quantity }]
+                    : [];
+                return sum + selections
+                  .filter(selection => selection.variantId === variantId)
+                  .reduce((selectionSum, selection) => selectionSum + (Number(selection.quantity) || 0), 0);
+              }, 0)
+          : 0;
+        if (quantity > available + reservedQty) {
+          setSaving(false);
+          return showError(`Insufficient option quantity in ${location === 'dhaka' ? 'Dhaka' : 'Chittagong'} for "${product.name}". Available: ${available + reservedQty}`);
         }
       }
     }
@@ -718,6 +1332,11 @@ export default function NewOrder() {
         productName: i.productName,
         version: i.version,
         variation: i.variation.trim() || undefined,
+        variantId: i.variantId || undefined,
+        variantAttributes: Object.keys(i.variantAttributes).length ? i.variantAttributes : undefined,
+        commissionAdjustment: i.commissionAdjustment,
+        variantSelections: i.variantSelections.length ? i.variantSelections : undefined,
+        variantPriceMode: i.variantSelections.length ? 'additive' : undefined,
         quantity: i.quantity,
         basePrice: i.basePrice,
         price: i.price,
@@ -762,13 +1381,71 @@ export default function NewOrder() {
 
     // Stock check for quote too
     const allProducts = Array.isArray(products) ? products : [];
+    const baseQuantities = new Map<string, { product: Product; location: 'dhaka' | 'chittagong'; quantity: number }>();
+    const variantQuantities = new Map<string, {
+      product: Product;
+      variantId: string;
+      location: 'dhaka' | 'chittagong';
+      quantity: number;
+    }>();
     for (const item of order.items) {
       const product = allProducts.find(p => p.id === item.productId);
       if (product) {
-        const available = item.location === 'dhaka' ? (product.dhaka || 0) : (product.chittagong || 0);
-        if (item.quantity > available) {
-          return showError(`Insufficient quantity in ${item.location === 'dhaka' ? 'Dhaka' : 'Chittagong'} for "${item.productName}". Available: ${available}`);
+        const stockLocation = item.location;
+        const itemSelections = item.variantSelections || [];
+        if (!product.variantGroups?.length && !itemSelections.length && !item.variantId) {
+          const baseKey = `${product.id}:${stockLocation}`;
+          const currentBase = baseQuantities.get(baseKey);
+          baseQuantities.set(baseKey, {
+            product,
+            location: stockLocation,
+            quantity: (currentBase?.quantity || 0) + (Number(item.quantity) || 0)
+          });
         }
+        const requiredCombinationGroups = (product.variantGroups || []).filter(group => !group.independent);
+        const hasCombinationSelection = itemSelections.length
+          ? itemSelections.some(selection =>
+              requiredCombinationGroups.length > 0
+              && requiredCombinationGroups.every(group => !!selection.attributes[group.id])
+              && Object.keys(selection.attributes).length === requiredCombinationGroups.length
+            )
+          : !!item.variantId;
+        if (product.variantGroups?.length && !itemSelections.length && !item.variantId) {
+          return showError(`Select all options for "${item.productName}" before downloading the quote.`);
+        }
+        if (requiredCombinationGroups.length && itemSelections.length && !hasCombinationSelection) {
+          return showError(`Select all combined options for "${item.productName}" before downloading the quote.`);
+        }
+        const selectedVariantQuantities = itemSelections.length
+          ? itemSelections.map(selection => ({ variantId: selection.variantId, quantity: selection.quantity }))
+          : item.variantId ? [{ variantId: item.variantId, quantity: item.quantity }] : [];
+        for (const selection of selectedVariantQuantities) {
+          const variant = product.variants?.find(candidate => candidate.id === selection.variantId);
+          if (!variant) return showError(`The selected option for "${item.productName}" is no longer available.`);
+          const variantKey = `${product.id}:${variant.id}:${stockLocation}`;
+          const currentVariant = variantQuantities.get(variantKey);
+          variantQuantities.set(variantKey, {
+            product,
+            variantId: variant.id,
+            location: stockLocation,
+            quantity: (currentVariant?.quantity || 0) + (Number(selection.quantity) || 0)
+          });
+        }
+      }
+    }
+    for (const requirement of baseQuantities.values()) {
+      const available = requirement.location === 'dhaka'
+        ? (requirement.product.dhaka || 0)
+        : (requirement.product.chittagong || 0);
+      if (requirement.quantity > available) {
+        return showError(`Insufficient quantity in ${requirement.location === 'dhaka' ? 'Dhaka' : 'Chittagong'} for "${requirement.product.name}". Available: ${available}`);
+      }
+    }
+    for (const requirement of variantQuantities.values()) {
+      const variant = requirement.product.variants?.find(candidate => candidate.id === requirement.variantId);
+      const available = Number(variant?.[requirement.location]) || 0;
+      if (requirement.quantity > available) {
+        return showError(`Insufficient option quantity in ${requirement.location === 'dhaka' ? 'Dhaka' : 'Chittagong'} for "${requirement.product.name}". Available: ${available}`);
       }
     }
 
@@ -803,6 +1480,11 @@ export default function NewOrder() {
       productName: i.productName,
       version: i.version,
       variation: i.variation.trim() || undefined,
+      variantId: i.variantId || undefined,
+      variantAttributes: Object.keys(i.variantAttributes).length ? i.variantAttributes : undefined,
+      commissionAdjustment: i.commissionAdjustment,
+      variantSelections: i.variantSelections.length ? i.variantSelections : undefined,
+      variantPriceMode: i.variantSelections.length ? 'additive' : undefined,
       quantity: i.quantity,
       basePrice: i.basePrice,
       price: i.price,
@@ -911,7 +1593,7 @@ export default function NewOrder() {
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Type</label>
-                      <select value={orderType} onChange={e => setOrderType(e.target.value as any)} className="w-full border border-slate-300 bg-slate-50 px-3 py-2 text-sm rounded-lg outline-none">
+                      <select value={orderType} onChange={e => changeOrderType(e.target.value as OrderType)} className="w-full border border-slate-300 bg-slate-50 px-3 py-2 text-sm rounded-lg outline-none">
                         <option value="dealer">Dealer</option>
                         {(!isMember || (editOrderId && originalOrderType === 'retail')) && <option value="retail">Retail</option>}
                       </select>
@@ -1074,7 +1756,8 @@ export default function NewOrder() {
                           updateItem={updateItem} 
                           removeItem={removeItem} 
                           addItem={addItem}
-                          selectedProductIds={items.map(i => i.productId).filter(Boolean)}
+                          updateVariantAttribute={updateVariantAttribute}
+                          updateIndependentVariant={updateIndependentVariant}
                         />
                       ))}
                     </SortableContext>
