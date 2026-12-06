@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import Layout from '@/components/Layout';
 import { api } from '@/services/api';
-import { Product, Category, ProductStockEntry, ProductStockTransfer, Slab } from '@/types';
+import { Product, ProductVariant, ProductVariantGroup, ProductVariantPriceCombination, Category, ProductStockEntry, ProductStockTransfer, Slab } from '@/types';
 import { Card, CardContent } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
@@ -83,6 +83,68 @@ const ProductSearch = ({ products, value, onChange, placeholder = "Search produc
     </div>
   );
 };
+
+const createVariantId = () => `VAR-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+const buildVariantCombinations = (
+  groups: ProductVariantGroup[],
+  existingVariants: ProductVariant[]
+): ProductVariant[] => {
+  const configuredGroups = groups.map(group => ({
+    ...group,
+    options: [...new Set((group.options || []).map(option => option.trim()).filter(Boolean))]
+  }));
+  if (!configuredGroups.length) return [];
+  if (configuredGroups.some(group => !group.options.length)) return existingVariants;
+
+  const independentGroups = configuredGroups.filter(group => group.independent);
+  const combinationGroups = configuredGroups.filter(group => !group.independent);
+  const buildCombinations = (optionGroups: ProductVariantGroup[]) => {
+    let combinations: Record<string, string>[] = [{}];
+    optionGroups.forEach(group => {
+      combinations = combinations.flatMap(attributes =>
+        group.options.map(option => ({ ...attributes, [group.id]: option }))
+      );
+    });
+    return combinations;
+  };
+  const desiredAttributes = [
+    ...independentGroups.flatMap(group => group.options.map(option => ({ [group.id]: option }))),
+    ...(combinationGroups.length ? buildCombinations(combinationGroups) : [])
+  ];
+
+  return desiredAttributes.map(attributes => {
+    const attributeIds = Object.keys(attributes).sort();
+    const existing = existingVariants.find(variant => {
+      const existingIds = Object.keys(variant.attributes || {}).sort();
+      return attributeIds.length === existingIds.length
+        && attributeIds.every(groupId => variant.attributes[groupId] === attributes[groupId]);
+    });
+    return {
+      id: existing?.id || createVariantId(),
+      attributes,
+      dhaka: Number(existing?.dhaka) || 0,
+      chittagong: Number(existing?.chittagong) || 0,
+      dealerPrice: Number(existing?.dealerPrice ?? existing?.price) || 0,
+      retailPrice: Number(existing?.retailPrice ?? existing?.price) || 0,
+      commissionAdjustment: existing ? Number(existing.commissionAdjustment) || 0 : 0
+    };
+  });
+};
+
+const duplicateProductForEdit = (product: Product): Partial<Product> => ({
+  ...product,
+  id: undefined,
+  name: `${product.name} (Copy)`,
+  dhaka: 0,
+  chittagong: 0,
+  variants: (product.variants || []).map(variant => ({
+    ...variant,
+    id: createVariantId(),
+    dhaka: 0,
+    chittagong: 0
+  }))
+});
 
 const SortableProductRow = ({ p, canDrag, getProductSlabText, setEditingProduct, deleteProduct, handleDuplicate, handleToggleStatus, handleOpenPosition }: any) => {
   const {
@@ -246,6 +308,7 @@ const Products = () => {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [productStatusFilter, setProductStatusFilter] = useState<'all' | 'active' | 'inactive'>('active');
   const [editingProduct, setEditingProduct] = useState<Partial<Product> | null>(null);
+  const [variantOptionDrafts, setVariantOptionDrafts] = useState<Record<string, string>>({});
   const [showCategoryManager, setShowCategoryManager] = useState(false);
   const [editingCategory, setEditingCategory] = useState<Category | null>(null);
   const [newCategoryName, setNewCategoryName] = useState('');
@@ -279,13 +342,16 @@ const Products = () => {
 
   const [stockTransferForm, setStockTransferForm] = useState<{
     productId: string;
+    variantId: string;
     from: 'dhaka' | 'chittagong';
     to: 'dhaka' | 'chittagong';
     quantity: number | string;
     date: string;
     note: string;
+    id?: string;
   }>({
     productId: '',
+    variantId: '',
     from: 'chittagong',
     to: 'dhaka',
     quantity: '',
@@ -298,6 +364,8 @@ const Products = () => {
     type: 'entry' | 'transfer';
     title: string;
     rows: Array<{ label: string; value: string }>;
+    id: string;
+    orderId?: string;
   } | null>(null);
   const isMobile = useIsMobile();
   const [viewMode, setViewMode] = useState<'tile' | 'list'>(() => isMobile ? 'tile' : 'list');
@@ -336,11 +404,88 @@ const Products = () => {
 
   const handleSaveProduct = async () => {
     if (editingProduct && editingProduct.name) {
+      if (!Number.isFinite(Number(editingProduct.retailPrice)) || Number(editingProduct.retailPrice) < 0) {
+        showError('Retail price must be a valid non-negative number.');
+        return;
+      }
+      if ((editingProduct.variantGroups || []).some(group => !group.name.trim() || !group.options.length)) {
+        showError('Give every option group a name and at least one option, or remove the empty group.');
+        return;
+      }
+      const independentGroups = (editingProduct.variantGroups || []).filter(group => group.independent);
+      const priceCombinationKeys = new Set<string>();
+      const invalidPriceCombination = (editingProduct.variantPriceCombinations || []).some(combination => {
+        const attributes = Object.entries(combination.attributes || {});
+        const key = JSON.stringify(attributes.sort(([a], [b]) => a.localeCompare(b)));
+        const duplicate = priceCombinationKeys.has(key);
+        priceCombinationKeys.add(key);
+        return duplicate
+          || attributes.length < 2
+          || attributes.some(([groupId, option]) => {
+            const group = independentGroups.find(candidate => candidate.id === groupId);
+            return !group || !group.options.includes(option);
+          })
+          || !Number.isFinite(Number(combination.dealerAdjustment))
+          || !Number.isFinite(Number(combination.retailAdjustment));
+      });
+      if (invalidPriceCombination) {
+        showError('Each price combination must use at least two valid independent options and have valid dealer and retail adjustments.');
+        return;
+      }
+      const invalidVariant = (editingProduct.variants || []).some(variant =>
+        !Number.isFinite(Number(variant.dealerPrice ?? variant.price)) || Number(variant.dealerPrice ?? variant.price) < 0
+        || !Number.isFinite(Number(variant.retailPrice ?? variant.price)) || Number(variant.retailPrice ?? variant.price) < 0
+        || !Number.isInteger(Number(variant.dhaka)) || Number(variant.dhaka) < 0
+        || !Number.isInteger(Number(variant.chittagong)) || Number(variant.chittagong) < 0
+        || !Number.isFinite(Number(variant.commissionAdjustment))
+      );
+      if (invalidVariant) {
+        showError('Option prices and commission adjustments must be valid numbers; option stock must be zero or a positive whole number.');
+        return;
+      }
       const isNewProduct = !editingProduct.id;
+      const previousProduct = products.find(product => product.id === editingProduct.id);
+      if (previousProduct) {
+        const oldDhaka = (previousProduct.variants || []).reduce((sum, variant) => sum + (Number(variant.dhaka) || 0), 0);
+        const oldChittagong = (previousProduct.variants || []).reduce((sum, variant) => sum + (Number(variant.chittagong) || 0), 0);
+        const newDhaka = (editingProduct.variants || []).reduce((sum, variant) => sum + (Number(variant.dhaka) || 0), 0);
+        const newChittagong = (editingProduct.variants || []).reduce((sum, variant) => sum + (Number(variant.chittagong) || 0), 0);
+        const getAttributesKey = (variant: ProductVariant) =>
+          JSON.stringify(Object.entries(variant.attributes || {}).sort(([a], [b]) => a.localeCompare(b)));
+        const newVariantKeys = new Set((editingProduct.variants || []).map(getAttributesKey));
+        const removesConfiguredOptionData = (previousProduct.variants || []).some(variant =>
+          !newVariantKeys.has(getAttributesKey(variant))
+          && (
+            (Number(variant.dhaka) || 0) > 0
+            || (Number(variant.chittagong) || 0) > 0
+            || (Number(variant.dealerPrice ?? variant.price) || 0) > 0
+            || (Number(variant.retailPrice ?? variant.price) || 0) > 0
+            || (Number(variant.commissionAdjustment) || 0) !== 0
+          )
+        );
+        if ((newDhaka < oldDhaka || newChittagong < oldChittagong || removesConfiguredOptionData)
+          && !confirm('This change removes or restructures saved option prices, stock or commission settings. Continue only if you intend to remove or reallocate that data.')) {
+          return;
+        }
+      }
       const initialDhaka = Number(editingProduct.dhaka || 0);
       const initialCtg = Number(editingProduct.chittagong || 0);
       const savedProduct = await api.saveProduct({
         ...editingProduct,
+        variations: [...new Set((editingProduct.variations || []).map(value => value.trim()).filter(Boolean))],
+        variantGroups: (editingProduct.variantGroups || [])
+          .map(group => ({
+            ...group,
+            name: group.name.trim(),
+            options: [...new Set((group.options || []).map(option => option.trim()).filter(Boolean))]
+          }))
+          .filter(group => group.name),
+        variants: editingProduct.variants || [],
+        variantPriceCombinations: (editingProduct.variantPriceCombinations || []).map(combination => ({
+          ...combination,
+          dealerAdjustment: Number(combination.dealerAdjustment) || 0,
+          retailAdjustment: Number(combination.retailAdjustment) || 0
+        })),
         dhaka: isNewProduct ? 0 : editingProduct.dhaka,
         chittagong: isNewProduct ? 0 : editingProduct.chittagong
       } as Product);
@@ -406,6 +551,7 @@ const Products = () => {
       }
       setProducts(await api.getProducts());
       setStockEntries(await api.getProductStockEntries());
+      setVariantOptionDrafts({});
       setEditingProduct(null);
       showSuccess('Product saved successfully');
     }
@@ -494,6 +640,157 @@ const Products = () => {
     setEditingProduct({ ...editingProduct, slabs });
   };
 
+  const addVariation = () => {
+    if (!editingProduct) return;
+    const variations = Array.isArray(editingProduct.variations) ? editingProduct.variations : [];
+    setEditingProduct({ ...editingProduct, variations: [...variations, ''] });
+  };
+
+  const updateVariation = (index: number, value: string) => {
+    if (!editingProduct) return;
+    const variations = [...(Array.isArray(editingProduct.variations) ? editingProduct.variations : [])];
+    variations[index] = value;
+    setEditingProduct({ ...editingProduct, variations });
+  };
+
+  const removeVariation = (index: number) => {
+    if (!editingProduct) return;
+    const variations = (Array.isArray(editingProduct.variations) ? editingProduct.variations : []).filter((_, i) => i !== index);
+    setEditingProduct({ ...editingProduct, variations });
+  };
+
+  const updateVariantGroups = (variantGroups: ProductVariantGroup[]) => {
+    if (!editingProduct) return;
+    const variants = buildVariantCombinations(
+      variantGroups,
+      editingProduct.variants || []
+    );
+    setEditingProduct({ ...editingProduct, variantGroups, variants });
+  };
+
+  const addVariantGroup = () => {
+    const groups = editingProduct?.variantGroups || [];
+    updateVariantGroups([...groups, {
+      id: createVariantId(),
+      name: '',
+      options: []
+    }]);
+  };
+
+  const updateVariantGroupName = (index: number, name: string) => {
+    if (!editingProduct) return;
+    const groups = [...(editingProduct.variantGroups || [])];
+    groups[index] = { ...groups[index], name };
+    updateVariantGroups(groups);
+  };
+
+  const updateVariantGroupIndependent = (index: number, independent: boolean) => {
+    if (!editingProduct) return;
+    const groups = [...(editingProduct.variantGroups || [])];
+    groups[index] = { ...groups[index], independent };
+    updateVariantGroups(groups);
+  };
+
+  const updateVariantGroupOptions = (index: number, value: string) => {
+    if (!editingProduct) return;
+    const groups = [...(editingProduct.variantGroups || [])];
+    groups[index] = {
+      ...groups[index],
+      options: [...new Set(value.split(',').map(option => option.trim()).filter(Boolean))]
+    };
+    updateVariantGroups(groups);
+  };
+
+  const commitVariantGroupOptions = (groupId: string) => {
+    const group = (editingProduct?.variantGroups || []).find(candidate => candidate.id === groupId);
+    if (!group) return;
+    setVariantOptionDrafts(current => ({
+      ...current,
+      [groupId]: group.options.join(', ')
+    }));
+  };
+
+  const removeVariantGroup = (index: number) => {
+    const currentGroups = editingProduct?.variantGroups || [];
+    const removedGroupId = currentGroups[index]?.id;
+    const groups = currentGroups.filter((_, groupIndex) => groupIndex !== index);
+    if (removedGroupId) {
+      setVariantOptionDrafts(current => {
+        const next = { ...current };
+        delete next[removedGroupId];
+        return next;
+      });
+    }
+    updateVariantGroups(groups);
+  };
+
+  const updateVariantField = (
+    variantId: string,
+    field: 'dealerPrice' | 'retailPrice' | 'dhaka' | 'chittagong' | 'commissionAdjustment',
+    value: number
+  ) => {
+    if (!editingProduct) return;
+    const variants = (editingProduct.variants || []).map(variant =>
+      variant.id === variantId ? { ...variant, [field]: value } : variant
+    );
+    setEditingProduct({ ...editingProduct, variants });
+  };
+
+  const addVariantPriceCombination = () => {
+    if (!editingProduct) return;
+    const combinations = editingProduct.variantPriceCombinations || [];
+    setEditingProduct({
+      ...editingProduct,
+      variantPriceCombinations: [
+        ...combinations,
+        {
+          id: createVariantId(),
+          attributes: {},
+          dealerAdjustment: 0,
+          retailAdjustment: 0
+        }
+      ]
+    });
+  };
+
+  const updateVariantPriceCombination = (
+    combinationId: string,
+    update: Partial<ProductVariantPriceCombination>
+  ) => {
+    if (!editingProduct) return;
+    setEditingProduct({
+      ...editingProduct,
+      variantPriceCombinations: (editingProduct.variantPriceCombinations || []).map(combination =>
+        combination.id === combinationId ? { ...combination, ...update } : combination
+      )
+    });
+  };
+
+  const updateVariantPriceCombinationOption = (
+    combinationId: string,
+    groupId: string,
+    option: string
+  ) => {
+    if (!editingProduct) return;
+    const combinations = (editingProduct.variantPriceCombinations || []).map(combination => {
+      if (combination.id !== combinationId) return combination;
+      const attributes = { ...combination.attributes };
+      if (option) attributes[groupId] = option;
+      else delete attributes[groupId];
+      return { ...combination, attributes };
+    });
+    setEditingProduct({ ...editingProduct, variantPriceCombinations: combinations });
+  };
+
+  const removeVariantPriceCombination = (combinationId: string) => {
+    if (!editingProduct) return;
+    setEditingProduct({
+      ...editingProduct,
+      variantPriceCombinations: (editingProduct.variantPriceCombinations || [])
+        .filter(combination => combination.id !== combinationId)
+    });
+  };
+
   const handleSaveStockEntry = async () => {
     const safeItems = Array.isArray(stockEntryItems) ? stockEntryItems : [];
     const validItems = safeItems.filter(i => i && i.productId && Number(i.quantity) > 0);
@@ -561,6 +858,8 @@ const Products = () => {
     if (!product) return 0;
     return location === 'dhaka' ? (product.dhaka || 0) : (product.chittagong || 0);
   };
+  const transferProduct = products.find(product => product.id === stockTransferForm.productId);
+  const transferVariant = transferProduct?.variants?.find(variant => variant.id === stockTransferForm.variantId);
 
   const getSelectableProductsForRow = (rowIndex: number) => {
     const safeItems = Array.isArray(stockEntryItems) ? stockEntryItems : [];
@@ -656,20 +955,25 @@ const Products = () => {
     if (!stockTransferForm.productId || !stockTransferForm.quantity) return;
     const product = products.find(p => p.id === stockTransferForm.productId);
     if (!product) return;
+    if (product.variantGroups?.length && !transferVariant) {
+      showError('Select a product option to transfer.');
+      return;
+    }
 
     const result = await api.saveProductStockTransfer({
-      id: (stockTransferForm as any).id || '',
+      id: stockTransferForm.id || '',
       date: stockTransferForm.date,
       productId: stockTransferForm.productId,
       productName: product.name,
+      variantId: stockTransferForm.variantId || undefined,
       from: stockTransferForm.from,
       to: stockTransferForm.to,
       quantity: Number(stockTransferForm.quantity),
       note: stockTransferForm.note
     });
 
-    if (result && (result as any).success === false) {
-      showError((result as any).message || 'Could not transfer stock');
+    if ('success' in result && result.success === false) {
+      showError(result.message || 'Could not transfer stock');
       return;
     }
 
@@ -678,6 +982,7 @@ const Products = () => {
     setShowStockTransferDialog(false);
     setStockTransferForm({
       productId: '',
+      variantId: '',
       from: 'chittagong',
       to: 'dhaka',
       quantity: '',
@@ -707,13 +1012,17 @@ const Products = () => {
       type: 'transfer',
       title: `Transfer ${transfer.transferId || transfer.id}`,
       rows: [
-        { label: 'Product', value: transfer.productName },
+        { label: transfer.variantId ? 'Product option' : 'Product', value: transfer.variantId
+          ? `${transfer.productName} - ${Object.values(products.find(product => product.id === transfer.productId)?.variants?.find(variant => variant.id === transfer.variantId)?.attributes || {}).join(' ')}`
+          : transfer.productName },
         { label: 'Date', value: formatDisplayDate(transfer.date) },
         { label: 'From -> To', value: `${transfer.from.toUpperCase()} -> ${transfer.to.toUpperCase()}` },
         { label: 'Quantity', value: String(transfer.quantity) },
+        ...(transfer.orderId ? [{ label: 'Order', value: transfer.orderId }] : []),
         { label: 'Note', value: transfer.note || '-' }
       ],
-      id: transfer.id
+      id: transfer.id,
+      orderId: transfer.orderId
     });
     setHistoryDetailOpen(true);
   };
@@ -756,13 +1065,14 @@ const Products = () => {
     if (!t) return;
     setStockTransferForm({
       productId: t.productId,
+      variantId: t.variantId || '',
       from: t.from,
       to: t.to,
       quantity: String(t.quantity),
       date: t.date,
       note: t.note || '',
       id: t.id
-    } as any);
+    });
     setShowStockTransferDialog(true);
     setHistoryDetailOpen(false);
   };
@@ -796,7 +1106,7 @@ const Products = () => {
               <Button variant="outline" onClick={() => setShowCategoryManager(true)} className="h-11 w-full sm:w-auto"><Tags className="w-4 h-4 mr-2" /> Categories</Button>
               <Button variant="outline" onClick={() => setShowStockEntryDialog(true)} className="h-11 w-full sm:w-auto"><Warehouse className="w-4 h-4 mr-2" /> Stock Entry</Button>
               <Button variant="outline" onClick={() => setShowStockTransferDialog(true)} className="h-11 w-full sm:w-auto"><ArrowRightLeft className="w-4 h-4 mr-2" /> Stock Transfer</Button>
-              <Button onClick={() => setEditingProduct({ name: '', version: '', categoryId: '', retailPrice: 0, commission: 0, status: 'active', dhaka: 0, chittagong: 0, slabs: [] })} className="h-11 w-full sm:w-auto bg-slate-900"><Plus className="w-4 h-4 mr-2" /> Add Product</Button>
+              <Button onClick={() => setEditingProduct({ name: '', version: '', categoryId: '', retailPrice: 0, commission: 0, status: 'active', dhaka: 0, chittagong: 0, slabs: [], variantGroups: [], variants: [], variantPriceCombinations: [] })} className="h-11 w-full sm:w-auto bg-slate-900"><Plus className="w-4 h-4 mr-2" /> Add Product</Button>
             </div>
           </div>
           {isMobile && activeView === 'products' && (
@@ -832,7 +1142,7 @@ const Products = () => {
                             getProductSlabText={getProductSlabText}
                             setEditingProduct={setEditingProduct}
                             deleteProduct={handleDeleteProduct}
-                            handleDuplicate={(prod: Product) => setEditingProduct({ ...prod, id: undefined, name: `${prod.name} (Copy)` })}
+                            handleDuplicate={(prod: Product) => setEditingProduct(duplicateProductForEdit(prod))}
                             handleToggleStatus={handleToggleProductStatus}
                             handleOpenPosition={handleOpenPosition}
                           />
@@ -863,7 +1173,7 @@ const Products = () => {
                                 getProductSlabText={getProductSlabText}
                                 setEditingProduct={setEditingProduct}
                                 deleteProduct={handleDeleteProduct}
-                                handleDuplicate={(prod: Product) => setEditingProduct({ ...prod, id: undefined, name: `${prod.name} (Copy)`})}
+                                handleDuplicate={(prod: Product) => setEditingProduct(duplicateProductForEdit(prod))}
                                 handleToggleStatus={handleToggleProductStatus}
                                 handleOpenPosition={handleOpenPosition}
                               />
@@ -1003,8 +1313,13 @@ const Products = () => {
         </Dialog>
 
         {/* Product Edit Dialog */}
-        <Dialog open={!!editingProduct} onOpenChange={(open) => !open && setEditingProduct(null)}>
-          <DialogContent className="max-w-2xl">
+        <Dialog open={!!editingProduct} onOpenChange={(open) => {
+          if (!open) {
+            setVariantOptionDrafts({});
+            setEditingProduct(null);
+          }
+        }}>
+          <DialogContent className="w-[calc(100vw-2rem)] max-h-[90vh] max-w-5xl overflow-y-auto overscroll-contain">
             <DialogHeader><DialogTitle>{editingProduct?.id ? 'Edit Product' : 'New Product'}</DialogTitle></DialogHeader>
             <div className="space-y-4 py-4">
               <div className="space-y-2"><Label>Product Name</Label><Input value={editingProduct?.name} onChange={e => setEditingProduct({...editingProduct, name: e.target.value})} /></div>
@@ -1018,10 +1333,10 @@ const Products = () => {
                   </Select>
                 </div>
               </div>
-              <div className="grid grid-cols-4 gap-4">
+              <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
                 <div className="space-y-2">
                   <Label>Retail Price</Label>
-                  <Input type="number" value={editingProduct?.retailPrice || 0} onChange={e => setEditingProduct({...editingProduct, retailPrice: Number(e.target.value)})} />
+                  <Input type="number" min="0" value={editingProduct?.retailPrice || 0} onChange={e => setEditingProduct({...editingProduct, retailPrice: Number(e.target.value)})} />
                 </div>
                 <div className="space-y-2">
                   <Label>Commission / Unit</Label>
@@ -1056,7 +1371,7 @@ const Products = () => {
                   </Button>
                 </div>
                 {(editingProduct?.slabs || []).length === 0 && (
-                  <p className="text-xs text-slate-500">No slabs added. Dealer orders will use retail price.</p>
+                  <p className="text-xs text-slate-500">No slabs added. Dealer orders will use a base price of 0 until a quantity slab matches.</p>
                 )}
                 <div className="space-y-2">
                   {/* Header Row */}
@@ -1079,6 +1394,159 @@ const Products = () => {
                     ))}
                   </div>
                 </div>
+              </div>
+              <div className="space-y-3 rounded-lg border p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <Label>Product Options</Label>
+                    <p className="mt-1 text-xs text-slate-500">Add groups such as Color or Size. Mark a group independent to select options separately. Option stock is a limit within the product's total branch stock.</p>
+                  </div>
+                  <Button type="button" variant="outline" size="sm" onClick={addVariantGroup}>
+                    <Plus className="mr-1 h-3.5 w-3.5" /> Add Group
+                  </Button>
+                </div>
+                {(editingProduct?.variantGroups || []).map((group, index) => (
+                  <div className="grid gap-2 rounded-md bg-slate-50 p-2 md:grid-cols-[1fr_2fr_auto]" key={group.id}>
+                    <Input
+                      value={group.name}
+                      onChange={e => updateVariantGroupName(index, e.target.value)}
+                      placeholder="Group (e.g. Color)"
+                      aria-label={`Option group ${index + 1} name`}
+                    />
+                    <Input
+                      value={variantOptionDrafts[group.id] ?? (group.options || []).join(', ')}
+                      onChange={e => {
+                        setVariantOptionDrafts(current => ({ ...current, [group.id]: e.target.value }));
+                        updateVariantGroupOptions(index, e.target.value);
+                      }}
+                      onBlur={() => commitVariantGroupOptions(group.id)}
+                      placeholder="Options (e.g. Red, Blue)"
+                      aria-label={`Options for ${group.name || `group ${index + 1}`}`}
+                    />
+                    <Button type="button" variant="ghost" size="icon" className="justify-self-end text-red-400" onClick={() => removeVariantGroup(index)} aria-label={`Remove option group ${index + 1}`}>
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                    <label className="flex items-center gap-2 text-xs text-slate-700 md:col-span-2">
+                      <input
+                        type="checkbox"
+                        checked={!!group.independent}
+                        onChange={e => updateVariantGroupIndependent(index, e.target.checked)}
+                        className="h-4 w-4 rounded border-slate-300"
+                      />
+                      Independent options (not combined with other groups)
+                    </label>
+                  </div>
+                ))}
+                {((editingProduct?.variantGroups || []).filter(group => group.independent).length >= 2
+                  || !!editingProduct?.variantPriceCombinations?.length) && (
+                  <div className="space-y-3 border-t pt-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <Label>Independent Option Combination Pricing</Label>
+                        <p className="mt-1 text-xs text-slate-500">Set per-unit dealer and retail price increases or reductions when these independent options are selected together. Matching rules are added together.</p>
+                      </div>
+                      {(editingProduct?.variantGroups || []).filter(group => group.independent).length >= 2 && (
+                        <Button type="button" variant="outline" size="sm" onClick={addVariantPriceCombination}>
+                          <Plus className="mr-1 h-3.5 w-3.5" /> Add Rule
+                        </Button>
+                      )}
+                    </div>
+                    {(editingProduct?.variantPriceCombinations || []).length === 0 && (
+                      <p className="text-xs text-slate-500">No combination price rules configured.</p>
+                    )}
+                    {(editingProduct?.variantGroups || []).filter(group => group.independent).length < 2
+                      && !!editingProduct?.variantPriceCombinations?.length && (
+                        <p className="text-xs text-amber-700">At least two independent groups are required. Remove or restore the independent groups used by these rules before saving.</p>
+                      )}
+                    {(editingProduct?.variantPriceCombinations || []).map(combination => (
+                      <div className="grid min-w-0 grid-cols-1 items-end gap-2 rounded-md border bg-slate-50 p-2 md:grid-cols-[repeat(auto-fit,minmax(130px,1fr))_110px_110px_36px]" key={combination.id}>
+                        {(editingProduct?.variantGroups || []).filter(group => group.independent).map(group => (
+                          <label className="min-w-0 space-y-1 text-xs font-medium text-slate-600" key={group.id}>
+                            <span>{group.name || 'Independent option'}</span>
+                            <select
+                              className="h-9 w-full rounded-md border border-slate-300 bg-white px-2 text-sm text-slate-900"
+                              value={combination.attributes[group.id] || ''}
+                              onChange={event => updateVariantPriceCombinationOption(combination.id, group.id, event.target.value)}
+                              aria-label={`${group.name || 'Independent option'} for price combination`}
+                            >
+                              <option value="">Not included</option>
+                              {group.options.map(option => <option key={option} value={option}>{option}</option>)}
+                            </select>
+                          </label>
+                        ))}
+                        <label className="space-y-1 text-xs font-medium text-slate-600">
+                          <span>Dealer +/-</span>
+                          <Input type="number" step="any" value={combination.dealerAdjustment} onChange={event => updateVariantPriceCombination(combination.id, { dealerAdjustment: Number(event.target.value) })} aria-label={`Dealer price adjustment for rule ${combination.id}`} />
+                        </label>
+                        <label className="space-y-1 text-xs font-medium text-slate-600">
+                          <span>Retail +/-</span>
+                          <Input type="number" step="any" value={combination.retailAdjustment} onChange={event => updateVariantPriceCombination(combination.id, { retailAdjustment: Number(event.target.value) })} aria-label={`Retail price adjustment for rule ${combination.id}`} />
+                        </label>
+                        <Button type="button" variant="ghost" size="icon" className="justify-self-end text-red-400" onClick={() => removeVariantPriceCombination(combination.id)} aria-label="Remove price combination rule">
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {(editingProduct?.variants || []).length > 0
+                  && (editingProduct?.variantGroups || []).every(group => group.name.trim() && group.options.length > 0) && (
+                  <div className="space-y-2 border-t pt-3">
+                    <p className="text-xs text-slate-500">Independent options are separate selections; unchecked groups combine with each other. Each option has separate dealer and retail add-on prices, branch stock and commission adjustment. Changing a group’s mode may reset option values, so review prices, stock and commission.</p>
+                    <div className="overflow-x-auto">
+                      <div className="min-w-[700px]">
+                        <div className="grid grid-cols-[minmax(120px,1.4fr)_repeat(5,minmax(70px,1fr))] gap-2 px-1 text-[10px] font-bold uppercase text-slate-500">
+                          <span>Option / Combination</span><span>Dealer Add-on</span><span>Retail Add-on</span><span>Dhaka Qty</span><span>CTG Qty</span><span>Secondary Comm.</span>
+                        </div>
+                        <div className="max-h-56 space-y-2 overflow-y-auto">
+                          {(editingProduct?.variants || []).map(variant => (
+                            <div className="grid grid-cols-[minmax(120px,1.4fr)_repeat(5,minmax(70px,1fr))] items-center gap-2" key={variant.id}>
+                              <span className="break-words text-xs font-semibold">
+                                {Object.entries(variant.attributes || {})
+                                  .map(([groupId, option]) => {
+                                    const group = (editingProduct?.variantGroups || []).find(candidate => candidate.id === groupId);
+                                    return group?.name ? `${group.name}: ${option}` : option;
+                                  })
+                                  .filter(Boolean)
+                                  .join(' / ')}
+                              </span>
+                              <Input type="number" min="0" value={variant.dealerPrice ?? variant.price ?? 0} onChange={e => updateVariantField(variant.id, 'dealerPrice', Number(e.target.value))} aria-label={`Dealer add-on price for ${variant.id}`} />
+                              <Input type="number" min="0" value={variant.retailPrice ?? variant.price ?? 0} onChange={e => updateVariantField(variant.id, 'retailPrice', Number(e.target.value))} aria-label={`Retail add-on price for ${variant.id}`} />
+                              <Input type="number" min="0" value={variant.dhaka} onChange={e => updateVariantField(variant.id, 'dhaka', Number(e.target.value))} aria-label={`Dhaka quantity for ${variant.id}`} />
+                              <Input type="number" min="0" value={variant.chittagong} onChange={e => updateVariantField(variant.id, 'chittagong', Number(e.target.value))} aria-label={`Chittagong quantity for ${variant.id}`} />
+                              <Input type="number" value={variant.commissionAdjustment} onChange={e => updateVariantField(variant.id, 'commissionAdjustment', Number(e.target.value))} aria-label={`Secondary commission adjustment for ${variant.id}`} />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-500">Secondary commission is per unit: positive adds to the main commission; negative subtracts from it. Total commission cannot go below zero.</p>
+                  </div>
+                )}
+              </div>
+              <div className="space-y-3 rounded-lg border p-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <Label>Legacy Text Variations</Label>
+                    <p className="mt-1 text-xs text-slate-500">Existing text-only choices, retained for older products and orders.</p>
+                  </div>
+                  <Button type="button" variant="outline" size="sm" onClick={addVariation}>
+                    <Plus className="mr-1 h-3.5 w-3.5" /> Add Variation
+                  </Button>
+                </div>
+                {(editingProduct?.variations || []).map((variation, index) => (
+                  <div className="flex gap-2" key={index}>
+                    <Input
+                      value={variation}
+                      onChange={e => updateVariation(index, e.target.value)}
+                      placeholder={`Variation ${index + 1}`}
+                      aria-label={`Variation ${index + 1}`}
+                    />
+                    <Button type="button" variant="ghost" size="icon" className="shrink-0 text-red-400" onClick={() => removeVariation(index)} aria-label={`Remove variation ${index + 1}`}>
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </div>
+                ))}
               </div>
               <Button className="w-full bg-slate-900" onClick={handleSaveProduct}>Save Product</Button>
             </div>
@@ -1174,10 +1642,36 @@ const Products = () => {
                 <ProductSearch 
                   products={products} 
                   value={stockTransferForm.productId} 
-                  onChange={(v) => setStockTransferForm({ ...stockTransferForm, productId: v })} 
+                  onChange={(v) => setStockTransferForm({ ...stockTransferForm, productId: v, variantId: '' })}
                   placeholder="Select product to transfer..."
                 />
               </div>
+              {!!transferProduct?.variantGroups?.length && (
+                <div className="space-y-2">
+                  <Label>Product Option</Label>
+                  <Select
+                    value={stockTransferForm.variantId}
+                    onValueChange={variantId => setStockTransferForm({ ...stockTransferForm, variantId })}
+                  >
+                    <SelectTrigger><SelectValue placeholder="Select option to transfer..." /></SelectTrigger>
+                    <SelectContent>
+                      {(transferProduct.variants || []).map(variant => {
+                        const optionLabel = Object.entries(variant.attributes || {})
+                          .map(([groupId, option]) => {
+                            const group = transferProduct.variantGroups?.find(candidate => candidate.id === groupId);
+                            return group?.name ? `${group.name}: ${option}` : option;
+                          })
+                          .join(' / ');
+                        return (
+                          <SelectItem key={variant.id} value={variant.id}>
+                            {optionLabel || 'Option'} (DHK {variant.dhaka} / CTG {variant.chittagong})
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
                   <Label>From</Label>
@@ -1201,7 +1695,7 @@ const Products = () => {
                 </div>
                 <div className="space-y-2">
                   <Label>Quantity</Label>
-                  <Input type="number" value={stockTransferForm.quantity} onChange={(e) => setStockTransferForm({ ...stockTransferForm, quantity: e.target.value })} />
+                  <Input type="number" min="1" step="1" value={stockTransferForm.quantity} onChange={(e) => setStockTransferForm({ ...stockTransferForm, quantity: e.target.value })} />
                 </div>
               </div>
               <div className="space-y-2">
@@ -1210,10 +1704,16 @@ const Products = () => {
               </div>
               {stockTransferForm.productId && (
                 <p className="text-xs text-slate-500">
-                  Available in {stockTransferForm.from === 'dhaka' ? 'Dhaka' : 'CTG'}: {getAvailableQtyByLocation(stockTransferForm.productId, stockTransferForm.from)}
+                  Available in {stockTransferForm.from === 'dhaka' ? 'Dhaka' : 'CTG'}: {
+                    transferVariant
+                      ? Number(transferVariant[stockTransferForm.from]) || 0
+                      : getAvailableQtyByLocation(stockTransferForm.productId, stockTransferForm.from)
+                  }
                 </p>
               )}
-              <Button className="w-full bg-slate-900" onClick={handleSaveStockTransfer}>Transfer Stock</Button>
+              <Button className="w-full bg-slate-900" onClick={handleSaveStockTransfer} disabled={!!transferProduct?.variantGroups?.length && !transferVariant}>
+                {stockTransferForm.id ? 'Save Transfer' : 'Transfer Stock'}
+              </Button>
             </div>
           </DialogContent>
         </Dialog>
@@ -1223,16 +1723,17 @@ const Products = () => {
             <DialogHeader>
               <DialogTitle className="flex justify-between items-center pr-6">
                 <span>{historyDetail?.title || 'History Detail'}</span>
-                <div className="flex gap-2">
+                {!historyDetail?.orderId && <div className="flex gap-2">
                   <Button variant="outline" size="sm" onClick={() => historyDetail?.type === 'entry' ? handleEditEntry(historyDetail.id) : handleEditTransfer(historyDetail.id)}>
                     <Edit className="w-3 h-3 mr-1" /> Edit
                   </Button>
                   <Button variant="destructive" size="sm" onClick={() => historyDetail?.type === 'entry' ? handleDeleteEntry(historyDetail.id) : handleDeleteTransfer(historyDetail.id)}>
                     <Trash2 className="w-3 h-3 mr-1" /> Delete
                   </Button>
-                </div>
+                </div>}
               </DialogTitle>
             </DialogHeader>
+            {historyDetail?.orderId && <p className="text-xs text-slate-500">This transfer is linked to an approved order and is managed through that order.</p>}
             <div className="space-y-2 max-h-[60vh] overflow-auto pr-1">
               {historyDetail?.rows.map((row, idx) => (
                 <div key={idx} className="rounded-md border p-2">
