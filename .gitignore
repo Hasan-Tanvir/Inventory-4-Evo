@@ -23,12 +23,3 @@ dist-ssr
 *.sln
 *.sw?
 .dyad/
-
-# Local environment files
-.env
-.env.*
-!.env.example
-
-# Temporary screenshots
-/tmp-neworder-auth-stack.png
-/tmp-neworder.png
