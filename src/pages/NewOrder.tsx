@@ -1197,121 +1197,50 @@ export default function NewOrder() {
     const orderStatus = editOrderId && !isQuoteConversion ? originalOrderStatus : 'pending';
     const normalizedNotes = notes || '';
 
-    // Check stock availability
+    // Validate selected options without blocking orders for low or negative stock.
     if (!shouldSaveAsQuote) {
       const allProducts = Array.isArray(products) ? products : [];
       const originalOrder = editOrderId ? orders.find(o => o.id === editOrderId) : undefined;
-      const baseRequirements = new Map<string, { product: Product; location: 'dhaka' | 'chittagong'; quantity: number }>();
-      const variantRequirements = new Map<string, {
-        product: Product;
-        variantId: string;
-        location: 'dhaka' | 'chittagong';
-        quantity: number;
-      }>();
       for (const item of filledItems) {
         const product = allProducts.find(p => p.id === item.productId);
-        if (product) {
+        if (!product) continue;
+        const itemSelections = item.variantSelections || [];
+        const requiredCombinationGroups = (product.variantGroups || []).filter(group => !group.independent);
+        const hasCombinationSelection = itemSelections.length
+          ? itemSelections.some(selection =>
+              requiredCombinationGroups.length > 0
+              && requiredCombinationGroups.every(group => !!selection.attributes[group.id])
+              && Object.keys(selection.attributes).length === requiredCombinationGroups.length
+            )
+          : !!item.variantId;
+        if (product.variantGroups?.length && !itemSelections.length && !item.variantId) {
           const itemLocation = inventorySource === 'mixed' ? item.location : inventorySource;
-          const location = itemLocation;
-          const itemSelections = item.variantSelections || [];
-          if (!product.variantGroups?.length && !itemSelections.length && !item.variantId) {
-            const baseKey = `${product.id}:${location}`;
-            const baseRequirement = baseRequirements.get(baseKey);
-            baseRequirements.set(baseKey, {
-              product,
-              location,
-              quantity: (baseRequirement?.quantity || 0) + (Number(item.quantity) || 0)
-            });
-          }
-          const requiredCombinationGroups = (product.variantGroups || []).filter(group => !group.independent);
-          const hasCombinationSelection = itemSelections.length
-            ? itemSelections.some(selection =>
-                requiredCombinationGroups.length > 0
-                && requiredCombinationGroups.every(group => !!selection.attributes[group.id])
-                && Object.keys(selection.attributes).length === requiredCombinationGroups.length
-              )
-            : !!item.variantId;
-          if (product.variantGroups?.length && !itemSelections.length && !item.variantId) {
-            const unchangedLegacyItem = originalOrder?.items.some(originalItem =>
-              originalItem.productId === item.productId
-              && !originalItem.variantId
-              && !originalItem.variantSelections?.length
-              && originalItem.variation === item.variation
-              && originalItem.location === location
-            );
-            if (!unchangedLegacyItem) {
-              setSaving(false);
-              return showError(`Select all options for "${item.productName}".`);
-            }
-          }
-          if (requiredCombinationGroups.length && itemSelections.length && !hasCombinationSelection) {
+          const unchangedLegacyItem = originalOrder?.items.some(originalItem =>
+            originalItem.productId === item.productId
+            && !originalItem.variantId
+            && !originalItem.variantSelections?.length
+            && originalItem.variation === item.variation
+            && originalItem.location === itemLocation
+          );
+          if (!unchangedLegacyItem) {
             setSaving(false);
-            return showError(`Select all combined options for "${item.productName}".`);
-          }
-
-          const selectedVariantQuantities = itemSelections.length
-            ? itemSelections.map(selection => ({ variantId: selection.variantId, quantity: selection.quantity }))
-            : item.variantId ? [{ variantId: item.variantId, quantity: item.quantity }] : [];
-          for (const selection of selectedVariantQuantities) {
-            const variant = product.variants?.find(candidate => candidate.id === selection.variantId);
-            if (!variant) {
-              setSaving(false);
-              return showError(`The selected option for "${item.productName}" is no longer available. Refresh the product options and try again.`);
-            }
-            const variantKey = `${product.id}:${variant.id}:${location}`;
-            const variantRequirement = variantRequirements.get(variantKey);
-            variantRequirements.set(variantKey, {
-              product,
-              variantId: variant.id,
-              location,
-              quantity: (variantRequirement?.quantity || 0) + (Number(selection.quantity) || 0)
-            });
+            return showError(`Select all options for "${item.productName}".`);
           }
         }
-      }
-
-      for (const requirement of baseRequirements.values()) {
-        const { product, location, quantity } = requirement;
-        const available = location === 'dhaka' ? (product.dhaka || 0) : (product.chittagong || 0);
-        const reservedQty = originalOrderStatus === 'approved' && !originalIsQuote
-          ? (originalOrder?.items || [])
-              .filter(originalItem =>
-                originalItem.productId === product.id
-                && originalItem.location === location
-              )
-              .reduce((sum, originalItem) => sum + (Number(originalItem.quantity) || 0), 0)
-          : 0;
-        if (quantity > available + reservedQty) {
+        if (requiredCombinationGroups.length && itemSelections.length && !hasCombinationSelection) {
           setSaving(false);
-          return showError(`Insufficient quantity in ${location === 'dhaka' ? 'Dhaka' : 'Chittagong'} for "${product.name}". Available: ${available + reservedQty}`);
+          return showError(`Select all combined options for "${item.productName}".`);
         }
-      }
 
-      for (const requirement of variantRequirements.values()) {
-        const { product, variantId, location, quantity } = requirement;
-        const variant = product.variants?.find(candidate => candidate.id === variantId);
-        if (!variant) continue;
-        const available = Number(variant[location]) || 0;
-        const reservedQty = originalOrderStatus === 'approved' && !originalIsQuote
-          ? (originalOrder?.items || [])
-              .filter(originalItem =>
-                originalItem.productId === product.id
-                && originalItem.location === location
-              )
-              .reduce((sum, originalItem) => {
-                const selections = originalItem.variantSelections?.length
-                  ? originalItem.variantSelections
-                  : originalItem.variantId
-                    ? [{ variantId: originalItem.variantId, quantity: originalItem.quantity }]
-                    : [];
-                return sum + selections
-                  .filter(selection => selection.variantId === variantId)
-                  .reduce((selectionSum, selection) => selectionSum + (Number(selection.quantity) || 0), 0);
-              }, 0)
-          : 0;
-        if (quantity > available + reservedQty) {
-          setSaving(false);
-          return showError(`Insufficient option quantity in ${location === 'dhaka' ? 'Dhaka' : 'Chittagong'} for "${product.name}". Available: ${available + reservedQty}`);
+        const selectedVariantIds = itemSelections.length
+          ? itemSelections.map(selection => selection.variantId)
+          : item.variantId ? [item.variantId] : [];
+        for (const variantId of selectedVariantIds) {
+          const variant = product.variants?.find(candidate => candidate.id === variantId);
+          if (!variant) {
+            setSaving(false);
+            return showError(`The selected option for "${item.productName}" is no longer available. Refresh the product options and try again.`);
+          }
         }
       }
     }
