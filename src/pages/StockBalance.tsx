@@ -15,6 +15,7 @@ import { showSuccess } from '@/utils/toast';
 import { getTodayISO } from '@/utils/date';
 import { Package, MapPin, TrendingUp, DollarSign, Send, History, Edit, Trash2, Calendar } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { calculateDailyProductStockStatement } from '@/utils/stock-statement';
 
 const StockBalance = () => {
   const [products, setProducts] = useState<Product[]>([]);
@@ -127,127 +128,43 @@ const StockBalance = () => {
   };
 
   const calculateStockForDate = (productId: string, date: string) => {
-    const product = products.find(p => p.id === productId);
-    if (!product) return null;
-
-    let dhakaOpening = 0;
-    let ctgOpening = 0;
-    let dhakaAdded = 0;
-    let ctgAdded = 0;
-    let dhakaRemoved = 0;
-    let ctgRemoved = 0;
-    let dhakaTransferredIn = 0;
-    let ctgTransferredIn = 0;
-    let dhakaTransferredOut = 0;
-    let ctgTransferredOut = 0;
-
-    // Process all stock entries before/on the date
-    stockEntries.forEach(se => {
-      if (se.productId === productId) {
-        if (se.date <= date) {
-          if (se.date < date) {
-            if (se.location === 'dhaka') dhakaOpening += Number(se.quantity) || 0;
-            else ctgOpening += Number(se.quantity) || 0;
-          } else {
-            if (se.location === 'dhaka') dhakaAdded += Number(se.quantity) || 0;
-            else ctgAdded += Number(se.quantity) || 0;
-          }
-        }
-      }
-    });
-
-    // Process all stock transfers
-    stockTransfers.forEach(st => {
-      if (st.productId === productId) {
-        if (st.date <= date) {
-          if (st.date < date) {
-            if (st.from === 'dhaka') dhakaOpening -= Number(st.quantity) || 0;
-            else if (st.from === 'chittagong') ctgOpening -= Number(st.quantity) || 0;
-            if (st.to === 'dhaka') dhakaOpening += Number(st.quantity) || 0;
-            else if (st.to === 'chittagong') ctgOpening += Number(st.quantity) || 0;
-          } else {
-            if (st.from === 'dhaka') dhakaTransferredOut += Number(st.quantity) || 0;
-            else if (st.from === 'chittagong') ctgTransferredOut += Number(st.quantity) || 0;
-            if (st.to === 'dhaka') dhakaTransferredIn += Number(st.quantity) || 0;
-            else if (st.to === 'chittagong') ctgTransferredIn += Number(st.quantity) || 0;
-          }
-        }
-      }
-    });
-
-    // Process orders
-    orders.filter(o => !o.isQuote && o.status === 'approved' && o.date <= date).forEach(o => {
-      o.items.forEach(item => {
-        if (item.productId === productId) {
-          if (o.date < date) {
-            if (item.location === 'dhaka') dhakaOpening -= Number(item.quantity) || 0;
-            else ctgOpening -= Number(item.quantity) || 0;
-          } else {
-            if (item.location === 'dhaka') dhakaRemoved += Number(item.quantity) || 0;
-            else ctgRemoved += Number(item.quantity) || 0;
-          }
-        }
-      });
-    });
-
+    const row = calculateDailyProductStockStatement(
+      products,
+      stockEntries,
+      stockTransfers,
+      orders,
+      date,
+      date
+    ).find(item => item.product.id === productId);
+    if (!row) return null;
     return {
-      product,
+      product: row.product,
       dhaka: {
-        opening: dhakaOpening,
-        added: dhakaAdded + dhakaTransferredIn,
-        removed: dhakaRemoved + dhakaTransferredOut,
-        closing: dhakaOpening + dhakaAdded + dhakaTransferredIn - dhakaRemoved - dhakaTransferredOut
+        opening: row.openingStock.dhaka,
+        added: row.added.dhaka + row.transferredIn.dhaka,
+        removed: row.sold.dhaka + row.transferredOut.dhaka,
+        closing: row.closingStock.dhaka
       },
       ctg: {
-        opening: ctgOpening,
-        added: ctgAdded + ctgTransferredIn,
-        removed: ctgRemoved + ctgTransferredOut,
-        closing: ctgOpening + ctgAdded + ctgTransferredIn - ctgRemoved - ctgTransferredOut
+        opening: row.openingStock.chittagong,
+        added: row.added.chittagong + row.transferredIn.chittagong,
+        removed: row.sold.chittagong + row.transferredOut.chittagong,
+        closing: row.closingStock.chittagong
       }
     };
   };
 
-  const calculateStockReportForRange = (startDate: string, endDate: string) => {
-    return products.filter(p => p.status !== 'inactive').map(product => {
-      let totalSold = 0;
-      let dhakaSold = 0;
-      let ctgSold = 0;
-
-      // Calculate sold quantities in date range
-      orders.filter(o => !o.isQuote && o.status === 'approved' && o.date >= startDate && o.date <= endDate).forEach(o => {
-        o.items.forEach(item => {
-          if (item.productId === product.id) {
-            if (item.location === 'dhaka') dhakaSold += Number(item.quantity) || 0;
-            else ctgSold += Number(item.quantity) || 0;
-            totalSold += Number(item.quantity) || 0;
-          }
-        });
-      });
-
-      // Calculate opening stock at start date and closing stock at end date
-      const openingData = calculateStockForDate(product.id, startDate);
-      const closingData = calculateStockForDate(product.id, endDate);
-
-      return {
-        product,
-        openingStock: {
-          dhaka: openingData?.dhaka.opening ?? 0,
-          ctg: openingData?.ctg.opening ?? 0,
-          total: (openingData?.dhaka.opening ?? 0) + (openingData?.ctg.opening ?? 0)
-        },
-        sold: {
-          dhaka: dhakaSold,
-          ctg: ctgSold,
-          total: totalSold
-        },
-        closingStock: {
-          dhaka: closingData?.dhaka.closing ?? 0,
-          ctg: closingData?.ctg.closing ?? 0,
-          total: (closingData?.dhaka.closing ?? 0) + (closingData?.ctg.closing ?? 0)
-        }
-      };
-    });
-  };
+  const stockReportRows = useMemo(
+    () => calculateDailyProductStockStatement(
+      products,
+      stockEntries,
+      stockTransfers,
+      orders,
+      stockReportStartDate,
+      stockReportEndDate
+    ),
+    [products, stockEntries, stockTransfers, orders, stockReportStartDate, stockReportEndDate]
+  );
 
   return (
     <Layout>
@@ -583,6 +500,9 @@ const StockBalance = () => {
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-6 py-4">
+            <p className="text-sm text-amber-700">
+              Historical stock before each product's cutover date is unavailable. The statement starts from its saved opening balance.
+            </p>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label>Start Date</Label>
@@ -600,9 +520,11 @@ const StockBalance = () => {
                   <Table>
                     <TableHeader className="sticky top-0 bg-white shadow-sm">
                       <TableRow className="bg-slate-50/30">
-                        <TableHead className="text-xs font-bold uppercase">Product</TableHead>
+                        <TableHead className="text-xs font-bold uppercase">Product / Date</TableHead>
                         <TableHead className="text-xs font-bold uppercase text-center" colSpan={3}>Opening Stock</TableHead>
+                        <TableHead className="text-xs font-bold uppercase text-center" colSpan={3}>Stock Added</TableHead>
                         <TableHead className="text-xs font-bold uppercase text-center" colSpan={3}>Sold Quantity</TableHead>
+                        <TableHead className="text-xs font-bold uppercase text-center" colSpan={3}>Net Transfers</TableHead>
                         <TableHead className="text-xs font-bold uppercase text-center" colSpan={3}>Closing Stock</TableHead>
                       </TableRow>
                       <TableRow className="bg-slate-50/20">
@@ -616,26 +538,47 @@ const StockBalance = () => {
                         <TableHead className="text-xs font-bold uppercase text-center text-blue-600">Dhaka</TableHead>
                         <TableHead className="text-xs font-bold uppercase text-center text-orange-600">CTG</TableHead>
                         <TableHead className="text-xs font-bold uppercase text-center">Total</TableHead>
+                        <TableHead className="text-xs font-bold uppercase text-center text-blue-600">Dhaka</TableHead>
+                        <TableHead className="text-xs font-bold uppercase text-center text-orange-600">CTG</TableHead>
+                        <TableHead className="text-xs font-bold uppercase text-center">Total</TableHead>
+                        <TableHead className="text-xs font-bold uppercase text-center text-blue-600">Dhaka</TableHead>
+                        <TableHead className="text-xs font-bold uppercase text-center text-orange-600">CTG</TableHead>
+                        <TableHead className="text-xs font-bold uppercase text-center">Total</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {calculateStockReportForRange(stockReportStartDate, stockReportEndDate).map(item => (
-                        <TableRow key={item.product.id} className="hover:bg-slate-50/50 transition-colors">
+                      {stockReportRows.map(item => (
+                        <TableRow key={`${item.product.id}-${item.date}`} className="hover:bg-slate-50/50 transition-colors">
                           <TableCell className="py-4">
                             <div className="font-bold text-slate-900">{item.product.name}</div>
-                            <div className="text-[10px] text-slate-500">{item.product.version}</div>
+                            <div className="text-[10px] text-slate-500">{item.product.version} · {item.date}</div>
                           </TableCell>
                           <TableCell className="text-center">{item.openingStock.dhaka}</TableCell>
-                          <TableCell className="text-center">{item.openingStock.ctg}</TableCell>
+                          <TableCell className="text-center">{item.openingStock.chittagong}</TableCell>
                           <TableCell className="text-center font-bold bg-slate-50">{item.openingStock.total}</TableCell>
+                          <TableCell className="text-center text-green-600">{item.added.dhaka}</TableCell>
+                          <TableCell className="text-center text-green-600">{item.added.chittagong}</TableCell>
+                          <TableCell className="text-center font-bold bg-slate-50 text-green-600">{item.added.total}</TableCell>
                           <TableCell className="text-center text-red-600">{item.sold.dhaka}</TableCell>
-                          <TableCell className="text-center text-red-600">{item.sold.ctg}</TableCell>
+                          <TableCell className="text-center text-red-600">{item.sold.chittagong}</TableCell>
                           <TableCell className="text-center font-bold bg-slate-50 text-red-600">{item.sold.total}</TableCell>
+                          <TableCell className="text-center">{item.transferredIn.dhaka - item.transferredOut.dhaka}</TableCell>
+                          <TableCell className="text-center">{item.transferredIn.chittagong - item.transferredOut.chittagong}</TableCell>
+                          <TableCell className="text-center font-bold bg-slate-50">
+                            {item.transferredIn.total - item.transferredOut.total}
+                          </TableCell>
                           <TableCell className="text-center">{item.closingStock.dhaka}</TableCell>
-                          <TableCell className="text-center">{item.closingStock.ctg}</TableCell>
+                          <TableCell className="text-center">{item.closingStock.chittagong}</TableCell>
                           <TableCell className="text-center font-bold bg-slate-50">{item.closingStock.total}</TableCell>
                         </TableRow>
                       ))}
+                      {stockReportRows.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={16} className="py-8 text-center text-sm text-slate-500">
+                            No stock statement is available for this date range. Choose a date on or after the product cutover date.
+                          </TableCell>
+                        </TableRow>
+                      )}
                     </TableBody>
                   </Table>
                 </div>

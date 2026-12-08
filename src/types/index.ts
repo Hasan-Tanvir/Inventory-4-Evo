@@ -55,7 +55,18 @@ export interface Product {
   variantGroups?: ProductVariantGroup[];
   variants?: ProductVariant[];
   variantPriceCombinations?: ProductVariantPriceCombination[];
+  stockBaseline?: ProductStockBaseline;
   sortOrder?: number;
+}
+
+export interface ProductStockBaseline {
+  date: string;
+  dhaka: number;
+  chittagong: number;
+  variantBalances?: Record<string, {
+    dhaka: number;
+    chittagong: number;
+  }>;
 }
 
 export interface ProductVariantGroup {

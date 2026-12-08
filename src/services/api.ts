@@ -61,6 +61,138 @@ const COUNTER_KEYS = new Set([
 const SYNCED_KEYS = Object.values(KEYS);
 const isReady = () => isSupabaseConfigured && !!supabase;
 
+const getNextStockDate = (date = getTodayISO()) => {
+  const nextDate = new Date(`${date}T00:00:00.000Z`);
+  nextDate.setUTCDate(nextDate.getUTCDate() + 1);
+  return nextDate.toISOString().slice(0, 10);
+};
+
+const isValidStockDate = (date?: string) =>
+  !!date && /^\d{4}-\d{2}-\d{2}$/.test(date)
+  && new Date(`${date}T00:00:00.000Z`).toISOString().slice(0, 10) === date;
+
+interface StockBaselineDelta {
+  productId: string;
+  date: string;
+  location: 'dhaka' | 'chittagong';
+  quantity: number;
+  variantId?: string;
+}
+
+const getOrderStockDeltas = (order?: Order): StockBaselineDelta[] => {
+  if (!order || order.status !== 'approved' || order.isQuote || !Array.isArray(order.items)) return [];
+  const deltas = new Map<string, StockBaselineDelta>();
+  const addDelta = (
+    productId: string,
+    location: 'dhaka' | 'chittagong',
+    quantity: number,
+    variantId?: string
+  ) => {
+    if (!productId || !Number.isFinite(quantity) || !quantity) return;
+    const key = `${productId}:${variantId || 'base'}:${location}`;
+    const current = deltas.get(key);
+    deltas.set(key, {
+      productId,
+      date: order.date,
+      location,
+      variantId,
+      quantity: (current?.quantity || 0) + quantity
+    });
+  };
+  order.items.forEach(item => {
+    if (!item) return;
+    const location = item.location || (order.inventorySource === 'dhaka' ? 'dhaka' : 'chittagong');
+    if (location !== 'dhaka' && location !== 'chittagong') return;
+    const selections = item.variantSelections?.length
+      ? item.variantSelections
+      : item.variantId
+        ? [{ variantId: item.variantId, quantity: item.quantity }]
+        : [];
+    const lines = selections.length
+      ? selections.map(selection => ({ variantId: selection.variantId, quantity: Number(selection.quantity) || 0 }))
+      : [{ variantId: undefined, quantity: Number(item.quantity) || 0 }];
+    lines.forEach(line => {
+      const quantity = Number.isFinite(line.quantity) && line.quantity > 0 ? line.quantity : 0;
+      if (!quantity) return;
+      addDelta(item.productId, location, -quantity, line.variantId);
+    });
+  });
+  return Array.from(deltas.values()).filter(delta => delta.quantity !== 0);
+};
+
+const getTransferStockDeltas = (
+  transfer: ProductStockTransfer,
+  direction: 1 | -1 = 1
+): StockBaselineDelta[] => {
+  const quantity = Number(transfer.quantity);
+  if (!Number.isFinite(quantity) || quantity <= 0) return [];
+  return [
+    {
+      productId: transfer.productId,
+      date: transfer.date,
+      location: transfer.from,
+      quantity: -quantity * direction,
+      variantId: transfer.variantId
+    },
+    {
+      productId: transfer.productId,
+      date: transfer.date,
+      location: transfer.to,
+      quantity: quantity * direction,
+      variantId: transfer.variantId
+    }
+  ];
+};
+
+const adjustStockBaselines = async (deltas: StockBaselineDelta[]) => {
+  if (!deltas.length) return;
+  const products = await getRemote<Product[]>(KEYS.PRODUCTS, []);
+  const productsById = new Map((Array.isArray(products) ? products : []).map(product => [product.id, product]));
+  const changedProducts = new Map<string, Product>();
+  deltas.forEach(delta => {
+    const product = changedProducts.get(delta.productId) || productsById.get(delta.productId);
+    if (!product || !delta.date || !Number.isFinite(delta.quantity)) return;
+    const baseline = product.stockBaseline && isValidStockDate(product.stockBaseline.date)
+      ? product.stockBaseline
+      : {
+          date: getNextStockDate(),
+          dhaka: Math.max(0, Number(product.dhaka) || 0),
+          chittagong: Math.max(0, Number(product.chittagong) || 0),
+          variantBalances: Object.fromEntries((product.variants || []).map(variant => [
+            variant.id,
+            { dhaka: Math.max(0, Number(variant.dhaka) || 0), chittagong: Math.max(0, Number(variant.chittagong) || 0) }
+          ]))
+        };
+    if (delta.date >= baseline.date) return;
+    const updated: Product = { ...product, stockBaseline: { ...baseline } };
+    if (delta.variantId) {
+      const current = baseline.variantBalances?.[delta.variantId]
+        || (product.variants || []).find(variant => variant.id === delta.variantId);
+      if (!current) return;
+      updated.stockBaseline = {
+        ...updated.stockBaseline!,
+        variantBalances: {
+          ...(baseline.variantBalances || {}),
+          [delta.variantId]: {
+            ...current,
+            [delta.location]: Math.max(0, (Number(current[delta.location]) || 0) + delta.quantity)
+          }
+        }
+      };
+    } else {
+      updated.stockBaseline = {
+        ...updated.stockBaseline!,
+        [delta.location]: Math.max(0, (Number(baseline[delta.location]) || 0) + delta.quantity)
+      };
+    }
+    changedProducts.set(delta.productId, updated);
+    productsById.set(delta.productId, updated);
+  });
+  for (const product of changedProducts.values()) {
+    await pushRemote(KEYS.PRODUCTS, product);
+  }
+};
+
 const get = <T>(key: string, def: T): T => {
   const val = localStorage.getItem(key);
   try {
@@ -258,6 +390,7 @@ const getRemote = async <T>(key: string, def: T): Promise<T> => {
         variantGroups: row.variant_groups || [],
         variants: row.variants || [],
         variantPriceCombinations: row.variant_price_combinations || [],
+        stockBaseline: row.stock_baseline || undefined,
         sortOrder: row.sort_order
       }));
       // Sort products by sortOrder
@@ -535,6 +668,7 @@ const pushRemote = async (key: string, item: any) => {
         variant_groups: item.variantGroups || [],
         variants: item.variants || [],
         variant_price_combinations: item.variantPriceCombinations || [],
+        stock_baseline: item.stockBaseline || null,
         sort_order: item.sortOrder
       };
     } else if (key === KEYS.DEALERS) {
@@ -667,35 +801,6 @@ const pushRemote = async (key: string, item: any) => {
   }
 };
 
-const applyVariantStockDeltas = async (deltas: Array<{
-  productId: string;
-  variantId: string;
-  location: 'dhaka' | 'chittagong';
-  quantity: number;
-}>) => {
-  const nonZeroDeltas = deltas.filter(delta => delta.quantity !== 0);
-  if (!nonZeroDeltas.length) return;
-
-  const products = await getRemote<Product[]>(KEYS.PRODUCTS, []);
-  const productsToSave = new Map<string, Product>();
-  nonZeroDeltas.forEach(delta => {
-    const product = productsToSave.get(delta.productId)
-      || products.find(candidate => candidate.id === delta.productId);
-    const variant = product?.variants?.find(candidate => candidate.id === delta.variantId);
-    if (!product || !variant) return;
-    const updatedProduct = productsToSave.get(delta.productId) || { ...product };
-    updatedProduct.variants = (updatedProduct.variants || []).map(candidate =>
-      candidate.id === delta.variantId
-        ? { ...candidate, [delta.location]: (Number(candidate[delta.location]) || 0) + delta.quantity }
-        : candidate
-    );
-    productsToSave.set(delta.productId, updatedProduct);
-  });
-  for (const product of productsToSave.values()) {
-    await pushRemote(KEYS.PRODUCTS, product);
-  }
-};
-
 const removeRemote = async (key: string, id: string) => {
   if (!isReady()) return;
   const table = TABLE_MAP[key];
@@ -766,9 +871,113 @@ export const api = {
   },
 
   // Products
-  getProducts: () => getRemote<Product[]>(KEYS.PRODUCTS, []),
+  getProducts: async () => {
+    const products = await getRemote<Product[]>(KEYS.PRODUCTS, []);
+    const safeProducts = Array.isArray(products) ? products : [];
+    const changedProducts: Product[] = [];
+    const normalizedProducts = safeProducts.map(product => {
+      const dhaka = Math.max(0, Number(product.dhaka) || 0);
+      const chittagong = Math.max(0, Number(product.chittagong) || 0);
+      const hasBaseline = isValidStockDate(product.stockBaseline?.date)
+        && Number.isFinite(Number(product.stockBaseline.dhaka))
+        && Number.isFinite(Number(product.stockBaseline.chittagong));
+      const variantBalances = Object.fromEntries(
+        (product.variants || []).map(variant => [
+          variant.id,
+          {
+            dhaka: Math.max(0, Number(product.stockBaseline?.variantBalances?.[variant.id]?.dhaka ?? variant.dhaka) || 0),
+            chittagong: Math.max(0, Number(product.stockBaseline?.variantBalances?.[variant.id]?.chittagong ?? variant.chittagong) || 0)
+          }
+        ])
+      );
+      const normalized = {
+        ...product,
+        dhaka,
+        chittagong,
+        stockBaseline: {
+          date: hasBaseline ? product.stockBaseline!.date : getNextStockDate(),
+          dhaka: hasBaseline ? Math.max(0, Number(product.stockBaseline!.dhaka) || 0) : dhaka,
+          chittagong: hasBaseline ? Math.max(0, Number(product.stockBaseline!.chittagong) || 0) : chittagong,
+          variantBalances
+        },
+        variants: (product.variants || []).map(variant => ({
+          ...variant,
+          dhaka: Math.max(0, Number(variant.dhaka) || 0),
+          chittagong: Math.max(0, Number(variant.chittagong) || 0)
+        }))
+      };
+      if (normalized.dhaka !== product.dhaka
+        || normalized.chittagong !== product.chittagong
+        || !hasBaseline
+        || normalized.stockBaseline?.dhaka !== product.stockBaseline?.dhaka
+        || normalized.stockBaseline?.chittagong !== product.stockBaseline?.chittagong
+        || !product.stockBaseline?.variantBalances
+        || normalized.variants.some(variant =>
+          normalized.stockBaseline?.variantBalances?.[variant.id]?.dhaka
+            !== product.stockBaseline?.variantBalances?.[variant.id]?.dhaka
+          || normalized.stockBaseline?.variantBalances?.[variant.id]?.chittagong
+            !== product.stockBaseline?.variantBalances?.[variant.id]?.chittagong
+        )
+        || normalized.variants.some((variant, index) =>
+          variant.dhaka !== product.variants?.[index]?.dhaka
+          || variant.chittagong !== product.variants?.[index]?.chittagong
+        )) {
+        changedProducts.push(normalized);
+        return normalized;
+      }
+      return product;
+    });
+    for (const product of changedProducts) {
+      await pushRemote(KEYS.PRODUCTS, product);
+    }
+    return normalizedProducts;
+  },
   saveProduct: async (p: Product) => {
-    const product = { ...p, id: p.id || `PRD-${Date.now()}` };
+    const dhaka = Math.max(0, Number(p.dhaka) || 0);
+    const chittagong = Math.max(0, Number(p.chittagong) || 0);
+    const variants = (p.variants || []).map(variant => ({
+      ...variant,
+      dhaka: Math.max(0, Number(variant.dhaka) || 0),
+      chittagong: Math.max(0, Number(variant.chittagong) || 0)
+    }));
+    const savedProducts = await getRemote<Product[]>(KEYS.PRODUCTS, []);
+    const existing = savedProducts.find(candidate => candidate.id === p.id);
+    const stockChanged = !!existing && (
+      Number(existing.dhaka) !== dhaka
+      || Number(existing.chittagong) !== chittagong
+      || variants.some(variant => {
+        const previous = existing.variants?.find(candidate => candidate.id === variant.id);
+        return Number(previous?.dhaka) !== variant.dhaka || Number(previous?.chittagong) !== variant.chittagong;
+      })
+      || (existing.variants || []).some(variant => !variants.some(candidate => candidate.id === variant.id))
+    );
+    const stockBaseline = stockChanged
+      ? {
+          date: getNextStockDate(),
+          dhaka,
+          chittagong,
+          variantBalances: Object.fromEntries(variants.map(variant => [
+            variant.id,
+            { dhaka: variant.dhaka, chittagong: variant.chittagong }
+          ]))
+        }
+      : p.stockBaseline || {
+          date: getNextStockDate(),
+          dhaka,
+          chittagong,
+          variantBalances: Object.fromEntries(variants.map(variant => [
+            variant.id,
+            { dhaka: variant.dhaka, chittagong: variant.chittagong }
+          ]))
+        };
+    const product = {
+      ...p,
+      id: p.id || `PRD-${Date.now()}`,
+      dhaka,
+      chittagong,
+      stockBaseline,
+      variants
+    };
     await pushRemote(KEYS.PRODUCTS, product);
     return product;
   },
@@ -776,53 +985,134 @@ export const api = {
     await removeRemote(KEYS.PRODUCTS, id);
   },
   syncProductStock: async (productId: string) => {
-    // Use local cache directly to avoid network race conditions and improve performance
-    const entries = get<ProductStockEntry[]>(KEYS.PRODUCT_STOCK_ENTRIES, []);
-    const transfers = get<ProductStockTransfer[]>(KEYS.PRODUCT_STOCK_TRANSFERS, []);
-    const orders = get<Order[]>(KEYS.ORDERS, []);
+    const [entries, transfers, orders, products] = await Promise.all([
+      api.getProductStockEntries(),
+      api.getProductStockTransfers(),
+      api.getOrders(),
+      api.getProducts()
+    ]);
+    const product = products.find(p => p.id === productId);
+    if (!product) return;
 
-    const pEntries = entries.filter(e => e && e.productId === productId);
-    const pTransfers = transfers.filter(t => t && t.productId === productId && !t.variantId);
-    const pOrders = orders.filter(o => o && o.status === 'approved' && !o.isQuote && o.items.some(i => i.productId === productId));
+    const baseline = product.stockBaseline || {
+      date: getNextStockDate(),
+      dhaka: product.dhaka,
+      chittagong: product.chittagong,
+      variantBalances: Object.fromEntries((product.variants || []).map(variant => [
+        variant.id,
+        { dhaka: variant.dhaka, chittagong: variant.chittagong }
+      ]))
+    };
+    const daily = new Map<string, {
+      base: { dhaka: number; chittagong: number };
+      variants: Map<string, { dhaka: number; chittagong: number }>;
+    }>();
+    const getDay = (date: string) => {
+      let movement = daily.get(date);
+      if (!movement) {
+        movement = { base: { dhaka: 0, chittagong: 0 }, variants: new Map() };
+        daily.set(date, movement);
+      }
+      return movement;
+    };
+    const addVariantDelta = (date: string, variantId: string, location: 'dhaka' | 'chittagong', delta: number) => {
+      if (!variantId || !Number.isFinite(delta) || !delta) return;
+      const movement = getDay(date);
+      const variant = movement.variants.get(variantId) || { dhaka: 0, chittagong: 0 };
+      variant[location] += delta;
+      movement.variants.set(variantId, variant);
+    };
+    const addStockDelta = (
+      date: string,
+      location: 'dhaka' | 'chittagong',
+      delta: number,
+      variantId?: string
+    ) => {
+      if (!date || date < baseline.date || !Number.isFinite(delta) || !delta) return;
+      if (variantId) addVariantDelta(date, variantId, location, delta);
+      else getDay(date).base[location] += delta;
+    };
+    const quantity = (value: unknown) => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+    };
 
-    let dhaka = 0;
-    let chittagong = 0;
-
-    // 1. Add Entries (including initial quantities)
-    pEntries.forEach(e => {
-      if (e.location === 'dhaka') dhaka += Number(e.quantity) || 0;
-      else chittagong += Number(e.quantity) || 0;
+    (Array.isArray(entries) ? entries : []).forEach(entry => {
+      if (entry?.productId !== productId || (entry.location !== 'dhaka' && entry.location !== 'chittagong')) return;
+      addStockDelta(entry.date, entry.location, quantity(entry.quantity));
     });
-
-    // 2. Adjust for Transfers
-    pTransfers.forEach(t => {
-      const qty = Number(t.quantity) || 0;
-      if (t.from === 'dhaka') dhaka -= qty;
-      else if (t.from === 'chittagong') chittagong -= qty;
-
-      if (t.to === 'dhaka') dhaka += qty;
-      else if (t.to === 'chittagong') chittagong += qty;
+    (Array.isArray(transfers) ? transfers : []).forEach(transfer => {
+      if (transfer?.productId !== productId || !transfer.date || transfer.from === transfer.to
+        || (transfer.from !== 'dhaka' && transfer.from !== 'chittagong')
+        || (transfer.to !== 'dhaka' && transfer.to !== 'chittagong')) return;
+      const qty = quantity(transfer.quantity);
+      if (!qty) return;
+      addStockDelta(transfer.date, transfer.from, -qty, transfer.variantId);
+      addStockDelta(transfer.date, transfer.to, qty, transfer.variantId);
     });
-
-    // 3. Subtract Approved Orders
-    pOrders.forEach(o => {
-      o.items.forEach(item => {
-        if (item && item.productId === productId && !item.variantSelections?.length && !item.variantId) {
-          const qty = Number(item.quantity) || 0;
-          const loc = (item.location || o.inventorySource || 'chittagong').toLowerCase();
-          if (loc === 'dhaka') dhaka -= qty;
-          else chittagong -= qty;
+    (Array.isArray(orders) ? orders : []).forEach(order => {
+      if (!order || order.date < baseline.date || order.status !== 'approved' || order.isQuote
+        || !Array.isArray(order.items)) return;
+      order.items.forEach(item => {
+        if (!item || item.productId !== productId) return;
+        const location = item.location || order.inventorySource || 'chittagong';
+        if (location !== 'dhaka' && location !== 'chittagong') return;
+        const selections = item.variantSelections?.length
+          ? item.variantSelections.map(selection => ({ variantId: selection.variantId, quantity: selection.quantity }))
+          : item.variantId
+            ? [{ variantId: item.variantId, quantity: item.quantity }]
+            : [];
+        const itemQuantity = selections.length
+          ? selections.reduce((sum, selection) => sum + quantity(selection.quantity), 0)
+          : quantity(item.quantity);
+        if (!itemQuantity) return;
+        if (selections.length) {
+          selections.forEach(selection =>
+            addStockDelta(order.date, location, -quantity(selection.quantity), selection.variantId)
+          );
+        } else {
+          addStockDelta(order.date, location, -itemQuantity);
         }
       });
     });
 
-    // Update the product stock in remote and local
-    const products = await api.getProducts();
-    const product = products.find(p => p.id === productId);
-    if (product) {
-      const updatedProduct = { ...product, dhaka, chittagong };
-      // Push directly to remote, pushRemote will update local cache
-      await pushRemote(KEYS.PRODUCTS, updatedProduct);
+    let dhaka = Math.max(0, Number(baseline.dhaka) || 0);
+    let chittagong = Math.max(0, Number(baseline.chittagong) || 0);
+    const variantBalances = new Map(
+      (product.variants || []).map(variant => {
+        const opening = baseline.variantBalances?.[variant.id];
+        return [variant.id, {
+          dhaka: Math.max(0, Number(opening?.dhaka ?? variant.dhaka) || 0),
+          chittagong: Math.max(0, Number(opening?.chittagong ?? variant.chittagong) || 0)
+        }];
+      })
+    );
+    Array.from(daily.keys()).sort().forEach(date => {
+      const movement = daily.get(date)!;
+      dhaka = Math.max(0, dhaka + movement.base.dhaka);
+      chittagong = Math.max(0, chittagong + movement.base.chittagong);
+      movement.variants.forEach((delta, variantId) => {
+        const balance = variantBalances.get(variantId);
+        if (!balance) return;
+        balance.dhaka = Math.max(0, balance.dhaka + delta.dhaka);
+        balance.chittagong = Math.max(0, balance.chittagong + delta.chittagong);
+      });
+    });
+    const updatedVariants = (product.variants || []).map(variant => ({
+      ...variant,
+      ...(variantBalances.get(variant.id) || { dhaka: 0, chittagong: 0 })
+    }));
+    if (product.dhaka !== dhaka || product.chittagong !== chittagong
+      || updatedVariants.some((variant, index) =>
+        variant.dhaka !== product.variants?.[index]?.dhaka
+        || variant.chittagong !== product.variants?.[index]?.chittagong
+      )) {
+      await pushRemote(KEYS.PRODUCTS, {
+        ...product,
+        dhaka,
+        chittagong,
+        variants: updatedVariants
+      });
     }
   },
   reorderProducts: async (ids: string[]) => {
@@ -948,6 +1238,14 @@ export const api = {
       id: o.id || `ORD-${Date.now()}`,
       stockTransferFrom: undefined
     };
+    const allTransfers = await api.getProductStockTransfers();
+    const existingOrderTransfers = allTransfers.filter(transfer => transfer.orderId === order.id);
+    const baselineDeltas = [
+      ...getOrderStockDeltas(existing).map(delta => ({ ...delta, quantity: -delta.quantity })),
+      ...getOrderStockDeltas(order),
+      ...existingOrderTransfers.flatMap(transfer => getTransferStockDeltas(transfer, -1))
+    ];
+    await adjustStockBaselines(baselineDeltas);
     
     // 1. Handle Dealer Balance (only for regular/dealer orders that are approved)
     if (order.type !== 'retail' && !order.isQuote && order.status === 'approved') {
@@ -974,77 +1272,8 @@ export const api = {
     // 2. Handle Stock Sync (only when approved)
     await pushRemote(KEYS.ORDERS, order);
 
-    const allTransfers = await api.getProductStockTransfers();
-    const existingOrderTransfers = allTransfers.filter(transfer => transfer.orderId === order.id);
-    const oldOrderAffectsVariantStock = !!existing && existing.status === 'approved' && !existing.isQuote;
-    const newOrderAffectsVariantStock = order.status === 'approved' && !order.isQuote;
-    const oldOrderTransferApplied = !!existing && existingOrderTransfers.length > 0;
-    if (oldOrderAffectsVariantStock || newOrderAffectsVariantStock || oldOrderTransferApplied) {
-      const variantStockDeltas = new Map<string, {
-        productId: string;
-        variantId: string;
-        location: 'dhaka' | 'chittagong';
-        quantity: number;
-      }>();
-      const addVariantDelta = (item: Order['items'][number], direction: 1 | -1) => {
-        if (!item.productId) return;
-        const location = item.location === 'dhaka' ? 'dhaka' : 'chittagong';
-        const selections = item.variantSelections?.length
-          ? item.variantSelections
-          : item.variantId
-            ? [{ variantId: item.variantId, quantity: item.quantity }]
-            : [];
-        selections.forEach(selection => {
-          const key = `${item.productId}:${selection.variantId}:${location}`;
-          const current = variantStockDeltas.get(key);
-          variantStockDeltas.set(key, {
-            productId: item.productId,
-            variantId: selection.variantId,
-            location,
-            quantity: (current?.quantity || 0) + direction * (Number(selection.quantity) || 0)
-          });
-        });
-      };
-      const addOrderTransferDelta = (orderToAdjust: Order, direction: 1 | -1) => {
-        if (orderToAdjust.stockTransferFrom !== 'chittagong') return;
-        (orderToAdjust.items || []).forEach(item => {
-          const location = item.location === 'dhaka' ? 'dhaka' : 'chittagong';
-          if (location !== 'dhaka') return;
-          const selections = item.variantSelections?.length
-            ? item.variantSelections
-            : item.variantId
-              ? [{ variantId: item.variantId, quantity: item.quantity }]
-              : [];
-          selections.forEach(selection => {
-            (['chittagong', 'dhaka'] as const).forEach(location => {
-              const transferDirection = location === 'chittagong' ? direction : -direction;
-              const key = `${item.productId}:${selection.variantId}:${location}`;
-              const current = variantStockDeltas.get(key);
-              variantStockDeltas.set(key, {
-                productId: item.productId,
-                variantId: selection.variantId,
-                location,
-                quantity: (current?.quantity || 0) + transferDirection * (Number(selection.quantity) || 0)
-              });
-            });
-          });
-        });
-      };
-
-      if (oldOrderAffectsVariantStock) {
-        (existing.items || []).forEach(item => addVariantDelta(item, 1));
-      }
-      if (oldOrderTransferApplied) {
-        addOrderTransferDelta(existing, 1);
-      }
-      if (newOrderAffectsVariantStock) {
-        (order.items || []).forEach(item => addVariantDelta(item, -1));
-      }
-      await applyVariantStockDeltas([...variantStockDeltas.values()]);
-    }
-
     const retainedTransfers = allTransfers.filter(transfer => transfer.orderId !== order.id);
-    for (const transfer of allTransfers.filter(candidate => candidate.orderId === order.id)) {
+    for (const transfer of existingOrderTransfers) {
       await removeRemote(KEYS.PRODUCT_STOCK_TRANSFERS, transfer.id);
     }
     setLocal(KEYS.PRODUCT_STOCK_TRANSFERS, retainedTransfers);
@@ -1052,6 +1281,7 @@ export const api = {
     const productIdsToSync = new Set<string>();
     order.items.forEach(i => productIdsToSync.add(i.productId));
     if (existing) existing.items.forEach(i => productIdsToSync.add(i.productId));
+    existingOrderTransfers.forEach(transfer => productIdsToSync.add(transfer.productId));
     
     for (const pId of productIdsToSync) {
       await api.syncProductStock(pId);
@@ -1099,52 +1329,17 @@ export const api = {
       }
 
       // 2. Revert Stock
+      const orderTransfers = (await api.getProductStockTransfers()).filter(transfer => transfer.orderId === id);
+      await adjustStockBaselines(
+        [
+          ...getOrderStockDeltas(order).map(delta => ({ ...delta, quantity: -delta.quantity })),
+          ...orderTransfers.flatMap(transfer => getTransferStockDeltas(transfer, -1))
+        ]
+      );
       await removeRemote(KEYS.ORDERS, id);
 
-      const orderTransfers = (await api.getProductStockTransfers()).filter(transfer => transfer.orderId === id);
-      if ((order.status === 'approved' && !order.isQuote) || orderTransfers.length > 0) {
-        const variantDeltaMap = new Map<string, {
-          productId: string;
-          variantId: string;
-          location: 'dhaka' | 'chittagong';
-          quantity: number;
-        }>();
-        const addVariantDelta = (
-          productId: string,
-          variantId: string,
-          location: 'dhaka' | 'chittagong',
-          quantity: number
-        ) => {
-          const key = `${productId}:${variantId}:${location}`;
-          const current = variantDeltaMap.get(key);
-          variantDeltaMap.set(key, {
-            productId,
-            variantId,
-            location,
-            quantity: (current?.quantity || 0) + quantity
-          });
-        };
-        if (order.status === 'approved' && !order.isQuote) {
-          (order.items || []).forEach(item => {
-            const location = item.location === 'dhaka' ? 'dhaka' : 'chittagong';
-            const selections = item.variantSelections?.length
-              ? item.variantSelections
-              : item.variantId
-                ? [{ variantId: item.variantId, quantity: item.quantity }]
-                : [];
-            selections.forEach(selection => {
-              addVariantDelta(item.productId, selection.variantId, location, Number(selection.quantity) || 0);
-            });
-          });
-        }
-        orderTransfers.forEach(transfer => {
-          if (!transfer.variantId) return;
-          const quantity = Number(transfer.quantity) || 0;
-          addVariantDelta(transfer.productId, transfer.variantId, transfer.from, quantity);
-          addVariantDelta(transfer.productId, transfer.variantId, transfer.to, -quantity);
-        });
-        await applyVariantStockDeltas([...variantDeltaMap.values()]);
-      }
+      const affectedProductIds = new Set((order.items || []).map(item => item.productId));
+      orderTransfers.forEach(transfer => affectedProductIds.add(transfer.productId));
 
       for (const transfer of orderTransfers) {
         await removeRemote(KEYS.PRODUCT_STOCK_TRANSFERS, transfer.id);
@@ -1157,8 +1352,8 @@ export const api = {
       const filteredOrders = currentOrders.filter(o => o.id !== id);
       setLocal(KEYS.ORDERS, filteredOrders);
 
-      for (const item of order.items) {
-        await api.syncProductStock(item.productId);
+      for (const productId of affectedProductIds) {
+        await api.syncProductStock(productId);
       }
 
       // 3. Delete associated commission tokens
@@ -1308,7 +1503,28 @@ export const api = {
   getProductStockEntries: () => getRemote<ProductStockEntry[]>(KEYS.PRODUCT_STOCK_ENTRIES, []),
   saveProductStockEntry: async (entry: ProductStockEntry) => {
     const entries = await api.getProductStockEntries();
-    let e = { ...entry };
+    const existing = entries.find(candidate => candidate.id === entry.id);
+    const e = { ...entry };
+    const quantity = Number(e.quantity);
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      throw new Error('Stock entry quantity must be a positive whole number.');
+    }
+    const baselineDeltas: StockBaselineDelta[] = [];
+    if (existing) {
+      baselineDeltas.push({
+        productId: existing.productId,
+        date: existing.date,
+        location: existing.location,
+        quantity: -(Number(existing.quantity) || 0)
+      });
+    }
+    baselineDeltas.push({
+      productId: e.productId,
+      date: e.date,
+      location: e.location,
+      quantity
+    });
+    await adjustStockBaselines(baselineDeltas);
     if (!e.id) {
       const lastEntry = [...entries].sort((a, b) => (a.id || '').localeCompare(b.id || '', undefined, { numeric: true, sensitivity: 'base' })).reverse()[0];
       const lastIdMatch = lastEntry?.id?.match(/\d+/);
@@ -1318,7 +1534,9 @@ export const api = {
     
     // Sync with product stock
     await pushRemote(KEYS.PRODUCT_STOCK_ENTRIES, e);
-    await api.syncProductStock(e.productId);
+    for (const productId of new Set([existing?.productId, e.productId].filter(Boolean) as string[])) {
+      await api.syncProductStock(productId);
+    }
     return e;
   },
   saveProductStockEntries: async (entries: ProductStockEntry[]) => {
@@ -1328,6 +1546,12 @@ export const api = {
     const entries = await api.getProductStockEntries();
     const entry = entries.find(e => e.id === id);
     if (entry) {
+      await adjustStockBaselines([{
+        productId: entry.productId,
+        date: entry.date,
+        location: entry.location,
+        quantity: -(Number(entry.quantity) || 0)
+      }]);
       await removeRemote(KEYS.PRODUCT_STOCK_ENTRIES, id);
       // Force local update for instant sync
       const current = get<ProductStockEntry[]>(KEYS.PRODUCT_STOCK_ENTRIES, []);
@@ -1353,59 +1577,53 @@ export const api = {
       return { success: false, message: 'Order-generated transfers can only be changed by editing the order.' };
     }
 
-    if (existing?.variantId || transfer.variantId) {
-      const quantity = Number(transfer.quantity);
-      if (transfer.variantId && (!Number.isInteger(quantity) || quantity <= 0 || transfer.from === transfer.to)) {
-        return { success: false, message: 'Choose a valid option and a positive whole-number transfer quantity.' };
-      }
-
-      const products = await api.getProducts();
-      const product = products.find(candidate => candidate.id === transfer.productId);
-      const variant = transfer.variantId
-        ? product?.variants?.find(candidate => candidate.id === transfer.variantId)
-        : undefined;
-      if (!product || (transfer.variantId && !variant)) {
-        return { success: false, message: 'The selected product option is no longer available.' };
-      }
-      const previousSameSourceQty = existing?.productId === transfer.productId
-        && existing.variantId === transfer.variantId
-        && existing.from === transfer.from
-        ? Number(existing.quantity) || 0
-        : 0;
-      const availableAtSource = variant ? Number(variant[transfer.from]) || 0 : 0;
-      if (transfer.variantId && quantity > availableAtSource + previousSameSourceQty) {
-        return { success: false, message: `Insufficient option stock in ${transfer.from === 'dhaka' ? 'Dhaka' : 'CTG'}. Available: ${availableAtSource + previousSameSourceQty}` };
-      }
-
-      const deltas = new Map<string, { productId: string; variantId: string; location: 'dhaka' | 'chittagong'; quantity: number }>();
-      const addDelta = (productId: string, variantId: string, location: 'dhaka' | 'chittagong', delta: number) => {
-        const key = `${productId}:${variantId}:${location}`;
-        const current = deltas.get(key);
-        deltas.set(key, {
-          productId,
-          variantId,
-          location,
-          quantity: (current?.quantity || 0) + delta
-        });
-      };
-      if (existing?.variantId) {
-        addDelta(existing.productId, existing.variantId, existing.from, Number(existing.quantity) || 0);
-        addDelta(existing.productId, existing.variantId, existing.to, -(Number(existing.quantity) || 0));
-      }
-      if (transfer.variantId) {
-        addDelta(transfer.productId, transfer.variantId, transfer.from, -quantity);
-        addDelta(transfer.productId, transfer.variantId, transfer.to, quantity);
-      }
-
-      await pushRemote(KEYS.PRODUCT_STOCK_TRANSFERS, transfer);
-      await applyVariantStockDeltas([...deltas.values()]);
-      await api.syncProductStock(transfer.productId);
-      return transfer;
+    const quantity = Number(transfer.quantity);
+    if (!Number.isInteger(quantity) || quantity <= 0 || transfer.from === transfer.to) {
+      return { success: false, message: 'Choose different locations and a positive whole-number transfer quantity.' };
     }
-    
-    // Sync with product stock
+
+    const products = await api.getProducts();
+    const product = products.find(candidate => candidate.id === transfer.productId);
+    const variant = transfer.variantId
+      ? product?.variants?.find(candidate => candidate.id === transfer.variantId)
+      : undefined;
+    if (!product || (transfer.variantId && !variant)) {
+      return { success: false, message: 'The selected product option is no longer available.' };
+    }
+    const previousSameSourceQty = existing?.productId === transfer.productId
+      && existing.variantId === transfer.variantId
+      && existing.from === transfer.from
+      ? Number(existing.quantity) || 0
+      : 0;
+    const availableAtSource = variant
+      ? Number(variant[transfer.from]) || 0
+      : Number(product[transfer.from]) || 0;
+    if (quantity > availableAtSource + previousSameSourceQty) {
+      const optionLabel = transfer.variantId ? 'option ' : '';
+      return {
+        success: false,
+        message: `Insufficient ${optionLabel}stock in ${transfer.from === 'dhaka' ? 'Dhaka' : 'CTG'}. Available: ${availableAtSource + previousSameSourceQty}`
+      };
+    }
+
+    const baselineDeltas: StockBaselineDelta[] = [];
+    if (existing) {
+      const oldQuantity = Number(existing.quantity) || 0;
+      baselineDeltas.push(
+        { productId: existing.productId, date: existing.date, location: existing.from, quantity: oldQuantity, variantId: existing.variantId },
+        { productId: existing.productId, date: existing.date, location: existing.to, quantity: -oldQuantity, variantId: existing.variantId }
+      );
+    }
+    baselineDeltas.push(
+      { productId: transfer.productId, date: transfer.date, location: transfer.from, quantity: -quantity, variantId: transfer.variantId },
+      { productId: transfer.productId, date: transfer.date, location: transfer.to, quantity, variantId: transfer.variantId }
+    );
+    await adjustStockBaselines(baselineDeltas);
+
     await pushRemote(KEYS.PRODUCT_STOCK_TRANSFERS, transfer);
-    await api.syncProductStock(transfer.productId);
+    for (const productId of new Set([existing?.productId, transfer.productId])) {
+      await api.syncProductStock(productId);
+    }
     return transfer;
   },
   deleteProductStockTransfer: async (id: string) => {
@@ -1415,26 +1633,15 @@ export const api = {
       if (transfer.orderId) {
         throw new Error('Order-generated transfers must be reversed by deleting or editing their order.');
       }
+      const quantity = Number(transfer.quantity) || 0;
+      await adjustStockBaselines([
+        { productId: transfer.productId, date: transfer.date, location: transfer.from, quantity, variantId: transfer.variantId },
+        { productId: transfer.productId, date: transfer.date, location: transfer.to, quantity: -quantity, variantId: transfer.variantId }
+      ]);
       await removeRemote(KEYS.PRODUCT_STOCK_TRANSFERS, id);
       // Force local update for instant sync
       const current = get<ProductStockTransfer[]>(KEYS.PRODUCT_STOCK_TRANSFERS, []);
       setLocal(KEYS.PRODUCT_STOCK_TRANSFERS, current.filter(t => t.id !== id));
-      if (transfer.variantId) {
-        await applyVariantStockDeltas([
-          {
-            productId: transfer.productId,
-            variantId: transfer.variantId,
-            location: transfer.from,
-            quantity: Number(transfer.quantity) || 0
-          },
-          {
-            productId: transfer.productId,
-            variantId: transfer.variantId,
-            location: transfer.to,
-            quantity: -(Number(transfer.quantity) || 0)
-          }
-        ]);
-      }
       await api.syncProductStock(transfer.productId);
     }
   },
@@ -1881,32 +2088,12 @@ export const api = {
     return await api.getNextSerial(KEYS.PAYMENT_REFERENCE_COUNTER, 'P');
   },
   placeOrder: async (order: Order) => {
-    // If updating an existing approved order, reverse previous stock/balance
+    // Stock is recalculated from approved orders in saveOrder; do not reverse it here.
     if (order.id) {
       const orders = await api.getOrders();
       const existing = orders.find(o => o.id === order.id);
       if (existing && existing.status === 'approved' && !existing.isQuote) {
-        // 1. Reverse Stock
-        const products = await api.getProducts();
-        const reversalProductsMap: Record<string, Product> = {};
-
-        for (const item of (existing.items || [])) {
-          const product = products.find(p => p.id === item.productId);
-          if (product) {
-            const p = reversalProductsMap[product.id] || { ...product };
-            const itemLocation = (item.location || existing.inventorySource || 'chittagong').toLowerCase();
-            const source = itemLocation === 'dhaka' ? 'dhaka' : 'chittagong';
-            const currentStock = Number(p[source]) || 0;
-            p[source] = currentStock + (Number(item.quantity) || 0);
-            reversalProductsMap[product.id] = p;
-          }
-        }
-
-        for (const pId in reversalProductsMap) {
-          await api.saveProduct(reversalProductsMap[pId]);
-        }
-
-        // 2. Reverse Dealer Balance
+        // Reverse Dealer Balance
         if (existing.type === 'regular' && existing.dealerId) {
           const dealers = await api.getDealers();
           const dealer = dealers.find(d => d.id === existing.dealerId);

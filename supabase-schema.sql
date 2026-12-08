@@ -34,6 +34,7 @@ create table if not exists public.products (
   variant_groups jsonb not null default '[]'::jsonb,
   variants jsonb not null default '[]'::jsonb,
   variant_price_combinations jsonb not null default '[]'::jsonb,
+  stock_baseline jsonb,
   sort_order integer,
   created_at timestamptz not null default timezone('utc', now()),
   updated_at timestamptz not null default timezone('utc', now())
