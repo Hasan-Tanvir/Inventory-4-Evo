@@ -51,6 +51,18 @@ const StockBalance = () => {
       setSendAmounts(Array.isArray(s) ? s : []);
       setStockEntries(Array.isArray(se) ? se : []);
       setStockTransfers(Array.isArray(st) ? st : []);
+      const baselineDates = (Array.isArray(p) ? p : [])
+        .filter(product => product.status !== 'inactive' && product.stockBaseline?.date)
+        .map(product => product.stockBaseline?.date)
+        .filter((date): date is string => !!date)
+        .sort();
+      const latestBaselineDate = baselineDates[baselineDates.length - 1];
+      const statementDate = latestBaselineDate && latestBaselineDate > getTodayISO()
+        ? latestBaselineDate
+        : getTodayISO();
+      setStockHistoryDate(statementDate);
+      setStockReportStartDate(statementDate);
+      setStockReportEndDate(statementDate);
     };
     loadData();
   }, []);
