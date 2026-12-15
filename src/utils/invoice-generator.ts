@@ -83,6 +83,7 @@ export function generateInvoiceHtml(order: Order, isQuoteDoc: boolean, settings:
   const isUnpaid = paymentStatus === 'unpaid';
   const paidAmount = isPartialPayment ? (order.partialAmount || 0) : (paymentStatus === 'paid' ? netTotal : 0);
   const dueAmount = Math.max(netTotal - paidAmount, 0);
+  const amountInWords = numberToWords(Math.round(dueAmount || netTotal)).replace(/\s*Only$/, '');
 
   const paidRow = (isPartialPayment || isUnpaid) ? `
     <tr>
@@ -156,7 +157,7 @@ export function generateInvoiceHtml(order: Order, isQuoteDoc: boolean, settings:
   </table>
 
   <div style="font-size:12px;margin-bottom:28px;">
-    <em>In Word: &nbsp; ${numberToWords(Math.round(dueAmount || netTotal))} Taka Only</em>
+    <em>In Word: &nbsp; ${amountInWords} Taka Only</em>
   </div>
 
   <div style="font-size:12px;margin-top:8px;">

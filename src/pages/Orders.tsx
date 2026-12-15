@@ -39,6 +39,21 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { GripVertical } from 'lucide-react';
 
+const getOrderTypeBadgeClass = (type: Order['type']) =>
+  type === 'retail'
+    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+    : 'border-violet-200 bg-violet-50 text-violet-700';
+
+const getInventorySourceLabel = (source: Order['inventorySource']) =>
+  source === 'chittagong' ? 'CTG' : source === 'mixed' ? 'Mixed' : 'Dhaka';
+
+const getInventorySourceBadgeClass = (source: Order['inventorySource']) =>
+  source === 'chittagong'
+    ? 'border-amber-200 bg-amber-50 text-amber-700'
+    : source === 'mixed'
+      ? 'border-slate-200 bg-slate-100 text-slate-700'
+      : 'border-blue-200 bg-blue-50 text-blue-700';
+
 const SortableOrderRow = ({ 
   o, 
   user, 
@@ -90,13 +105,13 @@ const SortableOrderRow = ({
         {o.notes && <div className="text-[10px] text-slate-500 italic">Note: {o.notes}</div>}
       </TableCell>
       <TableCell>
-        <Badge variant="outline" className="text-[10px] font-bold uppercase">
+        <Badge variant="outline" className={cn("text-[10px] font-bold uppercase", getOrderTypeBadgeClass(o.type))}>
           {o.type === 'retail' ? 'Retail' : 'Dealer'}
         </Badge>
       </TableCell>
       <TableCell>
-        <Badge variant="outline" className="text-[10px] font-bold uppercase">
-          {o.inventorySource === 'chittagong' ? 'CTG' : o.inventorySource}
+        <Badge variant="outline" className={cn("text-[10px] font-bold uppercase", getInventorySourceBadgeClass(o.inventorySource))}>
+          {getInventorySourceLabel(o.inventorySource)}
         </Badge>
       </TableCell>
       <TableCell className="font-black text-slate-900 whitespace-nowrap">{o.netTotal.toLocaleString('en-IN')}</TableCell>
@@ -203,8 +218,13 @@ const SortableOrderCard = ({
       <p className="text-xs font-semibold">{o.customerName}</p>
       {o.notes && <p className="text-[10px] text-slate-500 italic">Note: {o.notes}</p>}
       <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Badge variant="outline" className="text-[10px] font-bold uppercase">{o.type}</Badge>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" className={cn("text-[10px] font-bold uppercase", getOrderTypeBadgeClass(o.type))}>
+            {o.type === 'retail' ? 'Retail' : 'Dealer'}
+          </Badge>
+          <Badge variant="outline" className={cn("text-[10px] font-bold uppercase", getInventorySourceBadgeClass(o.inventorySource))}>
+            {getInventorySourceLabel(o.inventorySource)}
+          </Badge>
           {o.status === 'pending' && <Badge className="bg-orange-100 text-orange-600 border-none shadow-none text-[10px] font-black uppercase">{user?.role === 'member' ? 'Pending Approval' : 'Pending'}</Badge>}
           {o.status === 'approved' && <Badge className="bg-emerald-100 text-emerald-600 border-none shadow-none text-[10px] font-black uppercase">Approved</Badge>}
           {o.status === 'rejected' && <Badge className="bg-red-100 text-red-600 border-none shadow-none text-[10px] font-black uppercase">Rejected</Badge>}
