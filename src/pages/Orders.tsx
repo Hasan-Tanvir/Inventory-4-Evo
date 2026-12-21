@@ -360,13 +360,21 @@ const Orders = () => {
     }
   };
 
-  const handlePrintOrder = (order: Order) => {
-    const config = api.getConfig();
-    if (!config) {
-      showError("Could not load configuration");
+  const handlePrintOrder = async (order: Order) => {
+    const printWindow = window.open('', '_blank');
+    if (!printWindow) {
+      showError('Pop-up blocked. Allow pop-ups to print this order.');
       return;
     }
-    printDoc(generateInvoiceHtml(order, order.isQuote, config));
+
+    try {
+      const config = await api.getConfig();
+      if (printWindow.closed) return;
+      printDoc(generateInvoiceHtml(order, order.isQuote, config), printWindow);
+    } catch (error) {
+      printWindow.close();
+      showError(`Could not load configuration: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
   };
 
   // Shipping dialog state & handlers

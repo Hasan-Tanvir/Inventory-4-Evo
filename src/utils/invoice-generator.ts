@@ -175,11 +175,17 @@ export function generateInvoiceHtml(order: Order, isQuoteDoc: boolean, settings:
 </html>`;
 }
 
-export function printDoc(html: string) {
-  const w = window.open('', '_blank');
-  if (w) {
-    w.document.write(html);
-    w.document.close();
-    setTimeout(() => w.print(), 300);
+export function printDoc(html: string, printWindow?: Window | null): boolean {
+  const w = printWindow === undefined ? window.open('', '_blank') : printWindow;
+  if (!w) {
+    return false;
   }
+
+  w.addEventListener('load', () => {
+    w.focus();
+    w.print();
+  }, { once: true });
+  w.document.write(html);
+  w.document.close();
+  return true;
 }
