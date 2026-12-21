@@ -17,6 +17,7 @@ import { getTodayISO } from '@/utils/date';
 import { numberToWords } from '@/lib/utils';
 import { CheckCircle2, Clock3, CreditCard, Plus, Trash2, Edit, Printer, Download, Calendar, Search } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { printDoc } from '@/utils/invoice-generator';
 
 const Payments = () => {
   const [dealers, setDealers] = useState<Dealer[]>([]);
@@ -245,21 +246,7 @@ const Payments = () => {
         </body>
       </html>
     `;
-    try {
-      // Fallback: trigger print via window if no printDoc from utils
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const w = window.open('', '_blank', 'width=900,height=1100');
-      if (w) {
-        w.document.open();
-        w.document.write(html);
-        w.document.close();
-        setTimeout(() => { w.focus(); w.print(); }, 250);
-      } else {
-        showError('Pop-up blocked, enable pop-ups for print');
-      }
-    } catch (e) {
-      showError('Failed to print');
-    }
+    printDoc(html);
   };
 
   const handleDealerSearch = (value: string) => {

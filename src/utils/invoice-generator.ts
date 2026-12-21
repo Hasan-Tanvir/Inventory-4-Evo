@@ -1,5 +1,6 @@
 import { Order, Customization } from '@/types';
 import { numberToWords } from '@/lib/utils';
+import { showError } from '@/utils/toast';
 
 export const formatNumber = (num: number): string => {
   return num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -175,17 +176,39 @@ export function generateInvoiceHtml(order: Order, isQuoteDoc: boolean, settings:
 </html>`;
 }
 
-export function printDoc(html: string, printWindow?: Window | null): boolean {
-  const w = printWindow === undefined ? window.open('', '_blank') : printWindow;
-  if (!w) {
-    return false;
-  }
+export function printDoc(html: string): void {
+  const frame = document.createElement('iframe');
+  frame.title = 'Print document';
+  frame.setAttribute('aria-hidden', 'true');
+  frame.setAttribute('sandbox', 'allow-modals allow-same-origin');
+  frame.style.cssText = 'position:fixed;left:-10000px;top:0;width:100vw;height:100vh;border:0;pointer-events:none;';
 
-  w.addEventListener('load', () => {
-    w.focus();
-    w.print();
+  let cleanupTimer: number;
+  const cleanup = () => {
+    window.clearTimeout(cleanupTimer);
+    frame.remove();
+  };
+
+  frame.addEventListener('load', () => {
+    const printWindow = frame.contentWindow;
+    if (!printWindow || typeof printWindow.print !== 'function') {
+      frame.remove();
+      showError('Printing is not supported in this browser.');
+      return;
+    }
+
+    cleanupTimer = window.setTimeout(cleanup, 60_000);
+    printWindow.addEventListener('afterprint', cleanup, { once: true });
+
+    try {
+      printWindow.focus();
+      printWindow.print();
+    } catch (error) {
+      cleanup();
+      showError(`Could not print document: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
   }, { once: true });
-  w.document.write(html);
-  w.document.close();
-  return true;
+
+  frame.srcdoc = html;
+  document.body.appendChild(frame);
 }

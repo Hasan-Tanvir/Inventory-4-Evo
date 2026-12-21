@@ -31,6 +31,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { GripVertical, Download, Printer, Settings2 } from 'lucide-react';
 import * as XLSX from 'xlsx';
+import { printDoc } from '@/utils/invoice-generator';
 
 const LS_KEY = 'central-stock-ui-v1';
 
@@ -515,13 +516,7 @@ export default function CentralStock() {
       return;
     }
 
-    const printWindow = window.open('', '_blank', 'width=1200,height=800');
-    if (!printWindow) {
-      showError('Pop-up blocked, enable pop-ups to print');
-      return;
-    }
-
-    printWindow.document.write(`<!doctype html><html><head><title>Central Stock</title><style>
+    printDoc(`<!doctype html><html><head><title>Central Stock</title><style>
       * { box-sizing: border-box; }
       body { margin: 0; padding: 16px; color: #111827; font-family: Arial, sans-serif; }
       h1 { margin: 0 0 12px; font-size: 18px; }
@@ -530,12 +525,6 @@ export default function CentralStock() {
       th { background: #f1f5f9; font-weight: 700; }
       @page { size: landscape; margin: 10mm; }
     </style></head><body><h1>Central Stock</h1>${table.outerHTML}</body></html>`);
-    printWindow.document.close();
-    printWindow.focus();
-    printWindow.setTimeout(() => {
-      printWindow.print();
-      printWindow.close();
-    }, 250);
   };
 
   return (

@@ -361,18 +361,10 @@ const Orders = () => {
   };
 
   const handlePrintOrder = async (order: Order) => {
-    const printWindow = window.open('', '_blank');
-    if (!printWindow) {
-      showError('Pop-up blocked. Allow pop-ups to print this order.');
-      return;
-    }
-
     try {
       const config = await api.getConfig();
-      if (printWindow.closed) return;
-      printDoc(generateInvoiceHtml(order, order.isQuote, config), printWindow);
+      printDoc(generateInvoiceHtml(order, order.isQuote, config));
     } catch (error) {
-      printWindow.close();
       showError(`Could not load configuration: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
   };
